@@ -1,0 +1,217 @@
+# Copyright (c) 2026 Ahmed Farag. All Rights Reserved.
+# Proprietary software - see LICENSE. No use, copying, modification,
+# or distribution without prior written permission.
+
+"""foundry CLI: demo / index / run / replay / lab / gates / build."""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+from .agent import Agent, Budget
+from .blueprint import execute_blueprint, marketplace_blueprint
+from .gates import GateContext, run_gates
+from .events import EventLog
+from .indexer import index_workspace, rank_files
+from .lab import Experiment, Lab, builtin_experiments
+from .policy import Policy
+from .providers import MockProvider, OpenAICompatible
+from .workspace import Workspace
+
+
+def _demo() -> int:
+    """End-to-end proof with no API key: fix a failing module, gated
+    by policy, verified by tests, sealed in a hash-chained log."""
+    root = Path(tempfile.mkdtemp(prefix="foundry-demo-"))
+    (root / "calc.py").write_text(
+        "def add(a, b):\n    return a - b  # bug: subtracts\n")
+    (root / "test_calc.py").write_text(
+        "import unittest\nfrom calc import add\n\n\nclass T(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n")
+    script = [
+        {"thought": "inspect the failing module", "tool": "read_file",
+         "args": {"path": "calc.py"}},
+        {"thought": "fix the operator", "tool": "patch_file",
+         "args": {"path": "calc.py", "old": "return a - b  # bug: subtracts",
+                  "new": "return a + b"}},
+        {"thought": "try finishing early (gate must reject)", "tool": "finish",
+         "args": {"summary": "fixed"}},
+        {"thought": "run tests", "tool": "run_command",
+         "args": {"command": "python3 -m unittest -q"}},
+        {"thought": "verified", "tool": "finish",
+         "args": {"summary": "add() now adds; tests green"}},
+    ]
+    agent = Agent(root, MockProvider(script), policy=Policy(mode="auto"),
+                  verify_command="python3 -m unittest -q")
+    result = agent.run("Fix add() in calc.py so the tests pass")
+    print(f"workspace : {root}")
+    print(f"status    : {result.status} in {result.steps} steps, {result.tokens} tokens")
+    print(f"summary   : {result.summary}")
+    print(f"verified  : {result.evidence['verified']}")
+    print(f"chain     : {result.evidence['chain']}")
+    print("git_status: " + result.evidence["git_status"])
+    return 0 if result.status == "done" and result.evidence["verified"] else 1
+
+
+def _lab(args) -> int:
+    if args.lab_cmd == "list":
+        for e in builtin_experiments():
+            print(f"{e.id:20s} {e.title}")
+        return 0
+    if args.spec:
+        experiments = [Experiment.from_spec(
+            json.loads(Path(args.spec).read_text()))]
+    else:
+        experiments = builtin_experiments()
+        if args.experiment:
+            wanted = set(args.experiment)
+            experiments = [e for e in experiments if e.id in wanted]
+            if not experiments:
+                print(f"no such experiment: {sorted(wanted)}", file=sys.stderr)
+                return 2
+    lab = Lab(Path(args.out))
+    if args.model:
+        # A fresh provider per experiment: providers are stateful.
+        reports = [lab.run_experiment(
+            e, provider=OpenAICompatible(model=args.model,
+                                         base_url=args.base_url),
+            provider_label=f"model:{args.model}") for e in experiments]
+        summary = {"experiments": len(reports),
+                   "passed": sum(1 for r in reports if r["score"]["passed"]),
+                   "mean_score": round(sum(r["score"]["total"] for r in reports)
+                                       / max(1, len(reports)), 1),
+                   "provider": f"model:{args.model}",
+                   "results": [{"experiment": r["experiment"],
+                                "score": r["score"]["total"],
+                                "grade": r["score"]["grade"],
+                                "passed": r["score"]["passed"],
+                                "steps": r["steps"]} for r in reports]}
+        from .lab import render_summary
+        Path(args.out).mkdir(parents=True, exist_ok=True)
+        (Path(args.out) / "summary.json").write_text(json.dumps(summary, indent=2))
+        (Path(args.out) / "summary.md").write_text(render_summary(summary))
+    else:
+        summary = lab.run_suite(experiments)
+    for r in summary["results"]:
+        print(f"{r['experiment']:20s} {r['score']:3d}/100 ({r['grade']}) "
+              f"{'PASS' if r['passed'] else 'FAIL'}  steps={r['steps']}")
+    print(f"passed {summary['passed']}/{summary['experiments']}  "
+          f"mean {summary['mean_score']}/100  provider={summary['provider']}")
+    print(f"reports: {args.out}/summary.md")
+    return 0 if summary["passed"] == summary["experiments"] else 1
+
+
+def _gates(args) -> int:
+    ctx = GateContext(root=Path(args.path), brief=args.brief,
+                      acceptance=args.accept or ["verified before production"],
+                      verify_command=args.verify)
+    verdict = run_gates(ctx)
+    for r in verdict.results:
+        print(f"{'PASS' if r.passed else 'FAIL'}  {r.gate:14s} ({r.role})"
+              + ("" if r.passed else "  " + "; ".join(r.findings)))
+    print("PRODUCTION READY" if verdict.production_ready
+          else "NOT production ready")
+    return 0 if verdict.production_ready else 1
+
+
+def _build(args) -> int:
+    """Offline demo of the full-system builder: scaffold the example
+    marketplace blueprint and run the 7 gates per milestone."""
+    report = execute_blueprint(marketplace_blueprint(), Path(args.out))
+    for m in report.milestones:
+        print(f"{m['milestone']:18s} {m['title']:24s} "
+              f"gates {m['gates_passed']}/7")
+    print("PRODUCTION READY" if report.production_ready
+          else "NOT production ready")
+    print(f"output: {args.out}  plan: {args.out}/plan.json")
+    return 0 if report.production_ready else 1
+
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="foundry", description=__doc__)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("demo", help="run the self-contained end-to-end demo")
+    p_index = sub.add_parser("index", help="index a workspace")
+    p_index.add_argument("path", nargs="?", default=".")
+    p_index.add_argument("--task", default="")
+    p_run = sub.add_parser("run", help="run a task with a real model")
+    p_run.add_argument("task")
+    p_run.add_argument("--path", default=".")
+    p_run.add_argument("--model", required=True)
+    p_run.add_argument("--base-url", default="https://api.openai.com/v1")
+    p_run.add_argument("--mode", choices=["observe", "approve", "auto"],
+                       default="approve")
+    p_run.add_argument("--verify", default=None,
+                       help="command that must pass after the last write")
+    p_run.add_argument("--max-steps", type=int, default=40)
+    p_run.add_argument("--max-tokens", type=int, default=200_000)
+    p_lab = sub.add_parser("lab", help="software engineer lab: planner/coder/"
+                                       "reviewer/tester pipeline + scoring")
+    lab_sub = p_lab.add_subparsers(dest="lab_cmd", required=True)
+    lab_sub.add_parser("list", help="list built-in experiments")
+    p_lab_run = lab_sub.add_parser("run", help="run experiments, write reports")
+    p_lab_run.add_argument("--experiment", action="append", default=[],
+                           help="experiment id (repeatable); default: all")
+    p_lab_run.add_argument("--spec", default=None,
+                           help="JSON file with a custom experiment spec")
+    p_lab_run.add_argument("--out", default="lab-runs",
+                           help="output directory for workspaces + reports")
+    p_lab_run.add_argument("--model", default=None,
+                           help="real model via OpenAI-compatible endpoint; "
+                                "omit for the deterministic offline mock")
+    p_lab_run.add_argument("--base-url", default="https://api.openai.com/v1")
+    p_gates = sub.add_parser("gates", help="run the 7 review gates before production")
+    p_gates.add_argument("path", nargs="?", default=".")
+    p_gates.add_argument("--brief", default="Verify this project completely before production release.")
+    p_gates.add_argument("--accept", action="append", default=[])
+    p_gates.add_argument("--verify", default="python3 -m unittest discover -s tests -q")
+    p_build = sub.add_parser("build", help="full-system builder demo (example marketplace blueprint, scaffold + gates)")
+    p_build.add_argument("--out", default="build-demo")
+    p_replay = sub.add_parser("replay", help="print a session log")
+    p_replay.add_argument("path", help="workspace path (reads .foundry/session.jsonl)")
+    args = parser.parse_args(argv)
+
+    if args.cmd == "gates":
+        return _gates(args)
+    if args.cmd == "build":
+        return _build(args)
+    if args.cmd == "lab":
+        return _lab(args)
+    if args.cmd == "demo":
+        return _demo()
+    if args.cmd == "index":
+        idx = index_workspace(Workspace(Path(args.path)))
+        print(json.dumps({k: idx[k] for k in
+                          ("file_count", "languages", "symbol_count")}, indent=2))
+        if args.task:
+            print(json.dumps(rank_files(idx, args.task), indent=2))
+        return 0
+    if args.cmd == "replay":
+        log = EventLog(Path(args.path) / ".foundry" / "session.jsonl")
+        for ev in log.read():
+            print(f"{ev.seq:3d} {ev.kind:18s} {json.dumps(ev.payload)[:160]}")
+        ok, msg = log.verify()
+        print(("OK  " if ok else "BAD ") + msg)
+        return 0 if ok else 1
+    if args.cmd == "run":
+        def approver(what: str, risk, mode: str) -> bool:
+            return input(f"[approve {risk.value}] {what} ? [y/N] ").lower() == "y"
+        agent = Agent(Path(args.path),
+                      OpenAICompatible(model=args.model, base_url=args.base_url),
+                      policy=Policy(mode=args.mode, approver=approver),
+                      budget=Budget(max_steps=args.max_steps,
+                                    max_tokens=args.max_tokens),
+                      verify_command=args.verify)
+        result = agent.run(args.task)
+        print(json.dumps({"status": result.status, "summary": result.summary,
+                          "steps": result.steps, "tokens": result.tokens,
+                          "evidence": result.evidence}, indent=2, default=str))
+        return 0 if result.status == "done" else 1
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
