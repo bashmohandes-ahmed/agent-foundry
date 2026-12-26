@@ -1,0 +1,114 @@
+# Agent Foundry
+
+**A verification-first autonomous coding agent, designed for agents — not dashboards.**
+
+Most coding agents optimise for a human watching a chat window. Agent Foundry
+optimises for the thing actually doing the work: a model with a finite token
+budget, no memory between runs, and a tendency to claim success early. Every
+design decision follows from that.
+
+## Why it is different
+
+| Problem with chat-first agents | Agent Foundry answer |
+|---|---|
+| "Done!" with no proof | **Verification gate** — `finish` is rejected until the verify command passes *after* the last write |
+| Session history can be edited or lost | **Hash-chained event log** — every step is an append-only, tamper-evident event; replay reconstructs the run |
+| Model talks its way into risky actions | **Policy engine outside the model** — observe / approve / auto modes, command allowlist, secret paths are never read or written, destructive patterns hard-denied in every mode |
+| Context windows stuffed with whole repos | **Token-budgeted context packing** — local symbol index ranks files by task relevance; history is packed deterministically under a hard budget |
+| Runaway cost | **Step + token budgets** that stop the loop cleanly, with a token ledger in the evidence |
+| Vague final messages | **Evidence bundle** — diff, git status, verify result, token spend, and session chain head returned together |
+
+## Quick start (no API key)
+
+```bash
+pip install -e .
+foundry demo          # fixes a failing module end-to-end, tests verify it
+foundry index . --task "fix invoice generation"
+foundry replay <workspace>   # audit a previous session, verify the chain
+foundry lab run              # software engineer lab: 3 experiments, scored
+foundry gates .              # 7 review gates before production
+foundry build                # full-system builder demo: blueprint + gates
+```
+
+## Run a real task
+
+```bash
+export OPENAI_API_KEY=...        # any OpenAI-compatible endpoint works
+foundry run "Fix the failing auth tests" \
+  --path ~/my-repo --model gpt-4o \
+  --mode approve --verify "python3 -m pytest -q" \
+  --max-steps 40 --max-tokens 200000
+```
+
+Local models work too: point `--base-url` at Ollama's OpenAI shim
+(`http://localhost:11434/v1`) with e.g. `--model qwen2.5-coder`.
+
+## Architecture
+
+```
+task ──► indexer (symbols/imports, relevance ranking)
+       ──► context packer (deterministic, token-budgeted)
+       ──► provider (mock | any OpenAI-compatible model) ── JSON action
+       ──► policy engine (risk classification, approval gates)
+       ──► tools (read / exact patch / search / sandboxed exec / git)
+       ──► verification gate ──► evidence bundle
+       └─► every step appended to the hash-chained event log
+```
+
+Zero runtime dependencies: Python 3.11+ standard library only.
+
+## The Software Engineer Lab
+
+`foundry lab run` puts the agent to work as an engineer in a team:
+**Planner** writes the plan and acceptance criteria, **Coder** (the agent
+loop) implements under policy + verification gates, **Reviewer** checks
+test files were not weakened, no secrets leaked, and the session chain
+is intact, **Tester** re-runs the tests outside the agent, and a fixed
+100-point rubric scores the result. Three seeded experiments (bug fix,
+feature-from-spec, input hardening) run offline with a deterministic
+mock; `--model` measures a real model on the identical rubric, and
+`--spec` runs your own experiment. See [docs/LAB.md](docs/LAB.md).
+
+## Seven gates + full-system builder
+
+Nothing reaches production on one opinion: every change passes **7
+review gates** — requirements, architecture, correctness, tests,
+security, reliability, release — each owned by a different reviewer
+role, with findings recorded in the hash-chained log and bounded
+fix-and-retry loops. On top of that, the **full-system builder**
+decomposes a brief into milestones and component tasks, assigns Lab
+roles, builds and verifies component by component, and gates every
+milestone. The flagship example workload is an app-marketplace-class
+platform blueprint (catalog, search, ranking, review integrity,
+privacy labels, accounts, payments, admin, API, deployment) — generic
+machinery for producing such a system A-to-Z, not a shipped store and
+no affiliation with any store operator. See
+[docs/GATES_AND_BUILDER.md](docs/GATES_AND_BUILDER.md).
+
+## Status
+
+Day 1 of a 15-day build (see [ROADMAP.md](ROADMAP.md)): core loop, policy,
+event log, indexer, context packer, providers, CLI, and tests are working.
+the Software Engineer Lab (planner/coder/reviewer/tester/scorer) is working.
+Multi-agent roles, worktree isolation, a web UI, and benchmark harness land
+in the following days — each day ships tested, working code.
+
+## Author
+
+Ahmed Farag — [Portfolio](https://bashmohandes-ahmedgithubio.vercel.app) ·
+[GitHub](https://github.com/bashmohandes-ahmed) ·
+[LinkedIn](https://www.linkedin.com/in/ahmed-f-208266329/) ·
+[LeetCode](https://leetcode.com/u/bashmohandes-ahmed/)
+
+Open to internships and referrals. Independent project; not affiliated with
+any existing agent framework — all code is original.
+
+## Licence
+
+Copyright © 2026 Ahmed Farag. **All Rights Reserved.**
+
+Agent Foundry is proprietary software. No licence is granted to use, copy,
+modify, distribute, sublicense, sell, or create derivative works from this
+project, in whole or in part, without the copyright holder's prior written
+permission. See [LICENSE](LICENSE) for the full terms. For licensing
+enquiries: ahmed.u.farag@gmail.com
