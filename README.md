@@ -28,6 +28,8 @@ foundry replay <workspace>   # audit a previous session, verify the chain
 foundry lab run              # software engineer lab: 3 experiments, scored
 foundry gates .              # 7 review gates before production
 foundry build                # full-system builder demo: blueprint + gates
+foundry undo .               # byte-exact undo of the last patch transaction
+foundry patch-history .      # list undo/redo transactions
 ```
 
 ## Run a real task
@@ -85,13 +87,28 @@ machinery for producing such a system A-to-Z, not a shipped store and
 no affiliation with any store operator. See
 [docs/GATES_AND_BUILDER.md](docs/GATES_AND_BUILDER.md).
 
+## Patch engine v2
+
+Every write is an **atomic transaction**: `apply_patch` lands a
+multi-file change (patch/create/delete/write operations) all-or-none —
+operations validate in memory first, commit by temp-file + rename,
+and roll back on failure, so a failed patch leaves the workspace
+untouched. Anchors resolve exact-first, then by unique
+whitespace-normalised or similarity recovery (ambiguity always
+fails; the engine never guesses). Each transaction is journalled
+with exact before/after bytes, giving **byte-exact undo/redo**
+(`foundry undo|redo|patch-history`) that refuses to clobber later
+edits unless forced. See [docs/PATCH_ENGINE.md](docs/PATCH_ENGINE.md).
+
 ## Status
 
-Day 1 of a 15-day build (see [ROADMAP.md](ROADMAP.md)): core loop, policy,
-event log, indexer, context packer, providers, CLI, and tests are working.
-the Software Engineer Lab (planner/coder/reviewer/tester/scorer) is working.
-Multi-agent roles, worktree isolation, a web UI, and benchmark harness land
-in the following days — each day ships tested, working code.
+Day 2 of a 15-day build (see [ROADMAP.md](ROADMAP.md)): core loop, policy,
+event log, indexer, context packer, providers, CLI, the Software Engineer
+Lab, the 7 review gates + full-system builder, and the patch engine v2
+(atomic multi-file patches, fuzzy anchors, byte-exact undo) are working —
+49 tests green. Test intelligence, worktree isolation, multi-agent roles,
+a web UI, and the benchmark harness land in the following days — each day
+ships tested, working code.
 
 ## Author
 

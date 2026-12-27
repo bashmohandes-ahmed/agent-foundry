@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.3.0 — Day 2: patch engine v2
+- Atomic multi-file patch transactions (`apply_patch`: patch/create/
+  delete/write ops): all operations validate in memory first, commit
+  via temp-file + fsync + rename, mid-commit failure rolls back.
+  A failed patch leaves the workspace untouched.
+- Fuzzy anchor recovery: exact unique anchor first, then unique
+  whitespace-normalised match (re-indented), then unique similarity
+  match (≥0.85 / ≥0.92 single-line, ≥0.05 margin). Ambiguity fails
+  loudly with scores; the engine never guesses a location.
+- Byte-exact undo/redo journal (`.foundry/undo.json`, 50 transactions
+  / 10 MB cap): CRLF, no-trailing-newline, created and deleted files
+  round-trip exactly; undo refuses to clobber later edits unless
+  forced; new patch clears redo. `write_file`/`patch_file` are
+  transactions too. CLI: `foundry undo|redo|patch-history`.
+- Policy checks every `apply_patch` path; undo/redo are writes for
+  the verification gate. Docs: `docs/PATCH_ENGINE.md`, ADR 0003.
+  22 new tests (49 total).
+
 ## 0.2.0 — Seven gates + full-system builder
 - `foundry gates`: 7 independent review gates before production
   (requirements, architecture, correctness, tests, security,
