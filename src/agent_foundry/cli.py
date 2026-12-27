@@ -2,7 +2,7 @@
 # Proprietary software - see LICENSE. No use, copying, modification,
 # or distribution without prior written permission.
 
-"""foundry CLI: demo / index / run / replay / lab / gates / build."""
+"""foundry CLI: demo / index / run / replay / lab / gates / build / undo."""
 from __future__ import annotations
 
 import argparse
@@ -19,7 +19,7 @@ from .indexer import index_workspace, rank_files
 from .lab import Experiment, Lab, builtin_experiments
 from .policy import Policy
 from .providers import MockProvider, OpenAICompatible
-from .workspace import Workspace
+from .workspace import Workspace, WorkspaceError
 
 
 def _demo() -> int:
@@ -170,6 +170,15 @@ def main(argv: list[str] | None = None) -> int:
     p_gates.add_argument("--verify", default="python3 -m unittest discover -s tests -q")
     p_build = sub.add_parser("build", help="full-system builder demo (example marketplace blueprint, scaffold + gates)")
     p_build.add_argument("--out", default="build-demo")
+    for name, help_text in (
+            ("undo", "undo the last patch transaction in a workspace (byte-exact)"),
+            ("redo", "redo the last undone patch transaction"),
+            ("patch-history", "list undo/redo patch transactions")):
+        p_patch = sub.add_parser(name, help=help_text)
+        p_patch.add_argument("path", nargs="?", default=".")
+        if name != "patch-history":
+            p_patch.add_argument("--force", action="store_true",
+                                 help="overwrite files changed since the transaction")
     p_replay = sub.add_parser("replay", help="print a session log")
     p_replay.add_argument("path", help="workspace path (reads .foundry/session.jsonl)")
     args = parser.parse_args(argv)
@@ -189,6 +198,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.task:
             print(json.dumps(rank_files(idx, args.task), indent=2))
         return 0
+    if args.cmd in {"undo", "redo", "patch-history"}:
+        ws = Workspace(Path(args.path))
+        try:
+            if args.cmd == "patch-history":
+                print(json.dumps(ws.patch_history(), indent=2))
+                return 0
+            fn = ws.undo_patch if args.cmd == "undo" else ws.redo_patch
+            print(json.dumps(fn(force=args.force), indent=2))
+            return 0
+        except WorkspaceError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
     if args.cmd == "replay":
         log = EventLog(Path(args.path) / ".foundry" / "session.jsonl")
         for ev in log.read():

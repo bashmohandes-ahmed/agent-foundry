@@ -1,0 +1,170 @@
+# Copyright (c) 2026 Ahmed Farag. All Rights Reserved.
+# Proprietary software - see LICENSE. No use, copying, modification,
+# or distribution without prior written permission.
+
+"""The agent loop: plan -> act through policy -> verify -> evidence.
+
+Differentiators baked into the loop itself:
+- Budgets: hard caps on steps and tokens; hitting one stops cleanly.
+- Verification gate: `finish` is rejected until a verify command has
+  passed after the last write (or the operator waives it explicitly).
+- Evidence bundle: diff, test output, token ledger, and the hash of
+  the event chain are returned together — claims ship with receipts.
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .context import pack
+from .events import EventLog
+from .executor import run_command
+from .indexer import index_workspace, rank_files
+from .policy import Decision, Policy
+from .workspace import Workspace, WorkspaceError
+
+
+@dataclass
+class Budget:
+    max_steps: int = 40
+    max_tokens: int = 200_000
+    spent_tokens: int = 0
+
+    def charge(self, tokens: int) -> bool:
+        self.spent_tokens += tokens
+        return self.spent_tokens <= self.max_tokens
+
+
+@dataclass
+class Result:
+    status: str
+    summary: str
+    steps: int
+    tokens: int
+    evidence: dict = field(default_factory=dict)
+
+
+class Agent:
+    def __init__(self, workspace: Path, provider, policy: Policy | None = None,
+                 budget: Budget | None = None, verify_command: str | None = None,
+                 session_dir: Path | None = None):
+        self.ws = Workspace(workspace)
+        self.provider = provider
+        self.policy = policy or Policy(mode="approve")
+        self.budget = budget or Budget()
+        self.verify_command = verify_command
+        session_dir = session_dir or (self.ws.root / ".foundry")
+        self.log = EventLog(Path(session_dir) / "session.jsonl")
+        self._dirty_since_verify = False
+        self._verified = verify_command is None
+
+    # -- tool dispatch -------------------------------------------------
+    def _dispatch(self, tool: str, args: dict) -> dict:
+        ws = self.ws
+        if tool == "list_files":
+            return {"files": ws.list_files(args.get("pattern", "**/*"))}
+        if tool == "read_file":
+            return {"content": ws.read_file(args["path"], args.get("start", 1),
+                                            args.get("end"))}
+        if tool == "search":
+            return {"hits": ws.search(args["query"])}
+        if tool == "index":
+            idx = index_workspace(ws)
+            return {"file_count": idx["file_count"], "languages": idx["languages"],
+                    "symbol_count": idx["symbol_count"]}
+        if tool == "write_file":
+            self._dirty_since_verify = True
+            return ws.write_file(args["path"], args["content"])
+        if tool == "patch_file":
+            self._dirty_since_verify = True
+            return ws.patch_file(args["path"], args["old"], args["new"],
+                                 allow_fuzzy=bool(args.get("allow_fuzzy", True)))
+        if tool == "apply_patch":
+            self._dirty_since_verify = True
+            return ws.apply_patch(args["ops"], label=str(args.get("label", "")))
+        if tool in {"undo_patch", "redo_patch"}:
+            self._dirty_since_verify = True
+            fn = ws.undo_patch if tool == "undo_patch" else ws.redo_patch
+            return fn(force=bool(args.get("force", False)))
+        if tool == "patch_history":
+            return ws.patch_history()
+        if tool == "run_command":
+            result = run_command(args["command"], ws.root,
+                                 timeout=int(args.get("timeout", 120)))
+            if self.verify_command and args["command"] == self.verify_command:
+                self._verified = result["exit_code"] == 0
+                if self._verified:
+                    self._dirty_since_verify = False
+            return result
+        if tool == "git_status":
+            return {"status": ws.git("status", "--short")}
+        if tool == "git_diff":
+            return {"diff": ws.git("diff")[:12000]}
+        raise WorkspaceError(f"unknown tool {tool}")
+
+    # -- main loop ------------------------------------------------------
+    def run(self, task: str) -> Result:
+        idx = index_workspace(self.ws)
+        self.log.append("task_started", {
+            "task": task, "provider": getattr(self.provider, "name", "?"),
+            "mode": self.policy.mode, "relevant_files": rank_files(idx, task)})
+        history: list[dict] = [{"task": task, "relevant": rank_files(idx, task)}]
+        status, summary, step = "budget_exhausted", "step budget reached", 0
+
+        for step in range(1, self.budget.max_steps + 1):
+            packed = pack(task, rank_files(idx, task), history)
+            reply = self.provider.next(task, packed["history"])
+            if not self.budget.charge(reply.input_tokens + reply.output_tokens):
+                status, summary = "budget_exhausted", "token budget reached"
+                self.log.append("budget_exhausted", {"tokens": self.budget.spent_tokens})
+                break
+            action = reply.action
+            tool, args = action.get("tool", ""), action.get("args", {}) or {}
+            self.log.append("action_proposed", {
+                "step": step, "tool": tool,
+                "thought": str(action.get("thought", ""))[:500],
+                "tokens": reply.input_tokens + reply.output_tokens})
+
+            if tool == "finish":
+                if self._dirty_since_verify or not self._verified:
+                    obs = {"error": "verification gate: run the verify command "
+                                    f"({self.verify_command!r}) successfully after "
+                                    "your last write before finishing"}
+                    self.log.append("finish_rejected", obs)
+                    history.append({"observation": obs})
+                    continue
+                status, summary = "done", str(args.get("summary", ""))
+                self.log.append("task_finished", {"summary": summary})
+                break
+
+            verdict = self.policy.classify(tool, args)
+            self.log.append("policy_verdict", {
+                "step": step, "tool": tool, "decision": verdict.decision.value,
+                "risk": verdict.risk.value, "reason": verdict.reason})
+            if verdict.decision is not Decision.ALLOW:
+                obs = {"denied": verdict.reason, "risk": verdict.risk.value}
+                history.append({"tool": tool, "observation": obs})
+                continue
+            try:
+                obs = self._dispatch(tool, args)
+            except (WorkspaceError, KeyError, OSError) as exc:
+                obs = {"error": str(exc)}
+            self.log.append("observation", {
+                "step": step, "tool": tool,
+                "result": json.loads(json.dumps(obs, default=str)[:6000]
+                                     if len(json.dumps(obs, default=str)) > 6000
+                                     else json.dumps(obs, default=str))})
+            history.append({"tool": tool, "observation": obs})
+
+        evidence = {
+            "git_status": self.ws.git("status", "--short"),
+            "git_diff": self.ws.git("diff")[:12000],
+            "verified": self._verified and not self._dirty_since_verify,
+            "verify_command": self.verify_command,
+            "tokens": self.budget.spent_tokens,
+            "session": self.log.summary(),
+            "chain": self.log.verify()[1],
+        }
+        return Result(status=status, summary=summary, steps=step,
+                      tokens=self.budget.spent_tokens, evidence=evidence)
