@@ -30,6 +30,9 @@ foundry gates .              # 7 review gates before production
 foundry build                # full-system builder demo: blueprint + gates
 foundry undo .               # byte-exact undo of the last patch transaction
 foundry patch-history .      # list undo/redo transactions
+foundry tests discover .     # test commands per stack, with evidence
+foundry tests affected . --changed src/calc.py   # only affected tests
+foundry tests run . --changed src/calc.py --repeats 3  # flake check
 ```
 
 ## Run a real task
@@ -100,14 +103,31 @@ with exact before/after bytes, giving **byte-exact undo/redo**
 (`foundry undo|redo|patch-history`) that refuses to clobber later
 edits unless forced. See [docs/PATCH_ENGINE.md](docs/PATCH_ENGINE.md).
 
+## Test intelligence
+
+`foundry tests discover` derives the test command per stack from repo
+evidence (package.json scripts, pytest config, go.mod, Cargo.toml,
+pom.xml, …) and shows that evidence. `foundry tests affected` selects
+only the tests a change can reach — reverse-dependency closure over a
+parsed import graph (Python AST, JS/TS imports, Go package rule) plus
+naming conventions, each selection with its reasons — and escalates
+to the full suite, saying why, when selection cannot be trusted
+(config change, deleted module, uncovered code). `foundry tests run
+--repeats N` detects flaky tests: a fail-then-pass is **flaky, never
+verified** (exit 3), with per-test history in
+`.foundry/test-history.json`. An affected-only pass is fast feedback;
+it never satisfies the verification gate. See
+[docs/TEST_INTELLIGENCE.md](docs/TEST_INTELLIGENCE.md).
+
 ## Status
 
-Day 2 of a 15-day build (see [ROADMAP.md](ROADMAP.md)): core loop, policy,
+Day 3 of a 15-day build (see [ROADMAP.md](ROADMAP.md)): core loop, policy,
 event log, indexer, context packer, providers, CLI, the Software Engineer
-Lab, the 7 review gates + full-system builder, and the patch engine v2
-(atomic multi-file patches, fuzzy anchors, byte-exact undo) are working —
-49 tests green. Test intelligence, worktree isolation, multi-agent roles,
-a web UI, and the benchmark harness land in the following days — each day
+Lab, the 7 review gates + full-system builder, the patch engine v2
+(atomic multi-file patches, fuzzy anchors, byte-exact undo), and test
+intelligence (discovery, affected-test selection, flaky detection) are
+working — 81 tests green. Worktree isolation, multi-agent roles, a web
+UI, and the benchmark harness land in the following days — each day
 ships tested, working code.
 
 ## Author
