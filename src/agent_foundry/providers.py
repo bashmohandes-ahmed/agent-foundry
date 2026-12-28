@@ -32,6 +32,9 @@ index{}, write_file{path,content}, patch_file{path,old,new},
 apply_patch{ops:[{path,action:patch|create|delete|write,old,new}],label}
   (atomic: all ops land or none; undoable),
 undo_patch{force}, redo_patch{force}, patch_history{},
+discover_tests{}, affected_tests{changed:[paths]},
+run_tests{changed:[paths],full,repeats} (affected-only pass
+is feedback, not verification; flaky never counts as green),
 run_command{command}, git_status{}, git_diff{}, finish{summary}.
 Rules: read before you patch; patch with exact unique anchors (a unique
 fuzzy anchor may recover, ambiguity always fails); prefer one

@@ -22,6 +22,8 @@ from .events import EventLog
 from .executor import run_command
 from .indexer import index_workspace, rank_files
 from .policy import Decision, Policy
+from .test_intel import (discover_stacks, run_test_plan,
+                         select_affected)
 from .workspace import Workspace, WorkspaceError
 
 
@@ -57,6 +59,7 @@ class Agent:
         session_dir = session_dir or (self.ws.root / ".foundry")
         self.log = EventLog(Path(session_dir) / "session.jsonl")
         self._dirty_since_verify = False
+        self._test_reports: list[dict] = []
         self._verified = verify_command is None
 
     # -- tool dispatch -------------------------------------------------
@@ -89,6 +92,41 @@ class Agent:
             return fn(force=bool(args.get("force", False)))
         if tool == "patch_history":
             return ws.patch_history()
+        if tool == "discover_tests":
+            return {"plans": [p.to_dict()
+                              for p in discover_stacks(ws.root)]}
+        if tool == "affected_tests":
+            return select_affected(ws.root,
+                                   [str(c) for c in args.get("changed") or []])
+        if tool == "run_tests":
+            # Fast feedback only: an affected-only (or even full-suite)
+            # run here never satisfies the verification gate, which
+            # still requires the operator's verify command. A flaky
+            # result is recorded as flaky, never as verified.
+            report = run_test_plan(
+                ws.root,
+                changed=[str(c) for c in args["changed"]]
+                if args.get("changed") is not None else None,
+                full=bool(args.get("full", False)),
+                repeats=int(args.get("repeats", 1)),
+                timeout=int(args.get("timeout", 300)))
+            summary = {
+                "command": report["command"],
+                "selected_count": report["selection"]["selected_count"],
+                "all_tests_count": report["selection"]["all_tests_count"],
+                "targeted": report["selection"]["targeted"],
+                "escalate_full": report["selection"]["escalate_full"],
+                "status": report["assessment"]["status"],
+                "flaky_tests": report["assessment"]["flaky_tests"],
+                "counts_as_verified":
+                    report["assessment"]["counts_as_verified"],
+                "exit_codes": report["assessment"]["exit_codes"],
+            }
+            self._test_reports.append(summary)
+            return {**summary,
+                    "selected": report["selection"]["selected"],
+                    "output_tail": report["runs"][-1]["output_tail"]
+                    if report["runs"] else ""}
         if tool == "run_command":
             result = run_command(args["command"], ws.root,
                                  timeout=int(args.get("timeout", 120)))
@@ -165,6 +203,8 @@ class Agent:
             "tokens": self.budget.spent_tokens,
             "session": self.log.summary(),
             "chain": self.log.verify()[1],
+            "test_intelligence": self._test_reports[-1]
+            if self._test_reports else None,
         }
         return Result(status=status, summary=summary, steps=step,
                       tokens=self.budget.spent_tokens, evidence=evidence)

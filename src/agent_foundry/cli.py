@@ -2,7 +2,8 @@
 # Proprietary software - see LICENSE. No use, copying, modification,
 # or distribution without prior written permission.
 
-"""foundry CLI: demo / index / run / replay / lab / gates / build / undo."""
+"""foundry CLI: demo / index / run / replay / lab / gates / build /
+undo / tests (discover / affected / run / flaky)."""
 from __future__ import annotations
 
 import argparse
@@ -19,6 +20,9 @@ from .indexer import index_workspace, rank_files
 from .lab import Experiment, Lab, builtin_experiments
 from .policy import Policy
 from .providers import MockProvider, OpenAICompatible
+from .test_intel import (discover_stacks, flaky_from_history,
+                         git_changed_files, load_history,
+                         run_test_plan, select_affected)
 from .workspace import Workspace, WorkspaceError
 
 
@@ -130,6 +134,71 @@ def _build(args) -> int:
 
 
 
+def _tests(args) -> int:
+    root = Path(args.path)
+    if args.tests_cmd == "discover":
+        plans = discover_stacks(root)
+        if args.json:
+            print(json.dumps([p.to_dict() for p in plans], indent=2))
+        elif not plans:
+            print("no test command discovered (no stack evidence found)")
+        for plan in plans:
+            print(f"{plan.stack:14s} {plan.command}"
+                  f"  [{'targeted' if plan.targeted else 'full-only'}]"
+                  f"  evidence: {', '.join(plan.evidence)}")
+            for note in plan.notes:
+                print(f"{'':14s} note: {note}")
+        return 0 if plans else 1
+    if args.tests_cmd == "flaky":
+        report = flaky_from_history(load_history(root), window=args.window)
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(f"runs considered: {report['runs_considered']}  "
+                  f"statuses: {report['statuses']}")
+            for f in report["flaky_tests"]:
+                print(f"FLAKY {f['test']}  passes={f['passes']} "
+                      f"fails={f['fails']}")
+            if not report["flaky_tests"]:
+                print("no flaky tests in recorded history")
+        return 3 if report["flaky_tests"] else 0
+    changed = args.changed if args.changed else None
+    if args.tests_cmd == "affected":
+        sel = select_affected(root, changed or git_changed_files(root))
+        if args.json:
+            print(json.dumps(sel, indent=2))
+        else:
+            print(f"changed: {', '.join(sel['changed']) or '(none)'}")
+            print(f"selected {sel['selected_count']}/{sel['all_tests_count']} "
+                  f"tests  stack={sel['stack']}  targeted={sel['targeted']}")
+            for s in sel["selected"]:
+                print(f"  {s['path']}  ({'; '.join(s['reasons'])})")
+            if sel["escalate_full"]:
+                print("ESCALATED to full suite: "
+                      + "; ".join(sel["escalation_reasons"]))
+            print(f"command: {sel['command']}")
+        return 0
+    # run: exit 0 only on a stable pass; 3 = flaky (never verified)
+    report = run_test_plan(root, changed=changed, full=args.full,
+                           repeats=args.repeats, timeout=args.timeout)
+    sel, assessment = report["selection"], report["assessment"]
+    if args.json:
+        print(json.dumps(report, indent=2, default=str))
+    else:
+        print(f"command : {report['command']}")
+        print(f"selected: {sel['selected_count']}/{sel['all_tests_count']} "
+              f"tests  targeted={sel['targeted']}  "
+              f"escalate_full={sel['escalate_full']}")
+        print(f"status  : {assessment['status']}  "
+              f"exit_codes={assessment['exit_codes']}  "
+              f"counts_as_verified={assessment['counts_as_verified']}")
+        for name in assessment["flaky_tests"]:
+            print(f"FLAKY   : {name}")
+        if assessment["note"]:
+            print(f"note    : {assessment['note']}")
+    return {"stable_pass": 0, "flaky": 3}.get(assessment["status"], 1)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="foundry", description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -179,10 +248,35 @@ def main(argv: list[str] | None = None) -> int:
         if name != "patch-history":
             p_patch.add_argument("--force", action="store_true",
                                  help="overwrite files changed since the transaction")
+    p_tests = sub.add_parser(
+        "tests", help="test intelligence: discover commands, select "
+                      "affected tests, run them, detect flakes")
+    tests_sub = p_tests.add_subparsers(dest="tests_cmd", required=True)
+    for name, help_text in (
+            ("discover", "discover test commands per stack from repo evidence"),
+            ("affected", "select only the tests a change can affect"),
+            ("run", "run affected (or full) tests; repeats detect flakes"),
+            ("flaky", "flaky tests from recorded run history")):
+        p_t = tests_sub.add_parser(name, help=help_text)
+        p_t.add_argument("path", nargs="?", default=".")
+        p_t.add_argument("--json", action="store_true")
+        if name in {"affected", "run"}:
+            p_t.add_argument("--changed", nargs="*", default=None,
+                             help="changed files (default: git status)")
+        if name == "run":
+            p_t.add_argument("--full", action="store_true",
+                             help="run the full suite instead of affected")
+            p_t.add_argument("--repeats", type=int, default=1,
+                             help="repeat the run to detect flaky tests")
+            p_t.add_argument("--timeout", type=int, default=300)
+        if name == "flaky":
+            p_t.add_argument("--window", type=int, default=20)
     p_replay = sub.add_parser("replay", help="print a session log")
     p_replay.add_argument("path", help="workspace path (reads .foundry/session.jsonl)")
     args = parser.parse_args(argv)
 
+    if args.cmd == "tests":
+        return _tests(args)
     if args.cmd == "gates":
         return _gates(args)
     if args.cmd == "build":

@@ -66,8 +66,15 @@ class Policy:
 
     def classify(self, tool: str, args: dict) -> Verdict:
         if tool in {"read_file", "list_files", "search", "index", "git_status",
-                    "git_diff", "patch_history"}:
+                    "git_diff", "patch_history", "discover_tests",
+                    "affected_tests"}:
             path = str(args.get("path", ""))
+            for changed in args.get("changed") or []:
+                changed = str(changed)
+                if SECRET_PATHS.search(changed) or changed.startswith("/") \
+                        or ".." in changed.split("/"):
+                    return Verdict(Decision.DENY, Risk.READ,
+                                   f"bad changed path: {changed}")
             if SECRET_PATHS.search(path):
                 return Verdict(Decision.DENY, Risk.READ, "secret-like path is never read")
             return Verdict(Decision.ALLOW, Risk.READ, "read-only")
@@ -97,6 +104,21 @@ class Policy:
                                    f"path escapes workspace: {path}")
             label = ", ".join(paths) if len(paths) <= 4 else f"{len(paths)} files"
             return self._gate(Risk.WRITE, f"{tool} {label}")
+        if tool == "run_tests":
+            repeats = args.get("repeats", 1)
+            if not isinstance(repeats, int) or not 1 <= repeats <= 10:
+                return Verdict(Decision.DENY, Risk.EXEC,
+                               "run_tests repeats must be an integer 1..10")
+            for changed in args.get("changed") or []:
+                changed = str(changed)
+                if SECRET_PATHS.search(changed) or changed.startswith("/") \
+                        or ".." in changed.split("/"):
+                    return Verdict(Decision.DENY, Risk.EXEC,
+                                   f"bad changed path: {changed}")
+            scope = "full suite" if args.get("full") else \
+                f"affected tests for {len(args.get('changed') or [])} changed file(s)"
+            return self._gate(Risk.EXEC,
+                              f"run_tests: {scope}, repeats={repeats}")
         if tool == "run_command":
             cmd = str(args.get("command", "")).strip()
             if DESTRUCTIVE.search(cmd):
