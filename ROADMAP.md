@@ -8,7 +8,7 @@ README/CHANGELOG updated, work committed. No day ships a mock-up.
 | 1 ✅ | Core loop, policy engine, hash-chained event log, repo indexer, token-budgeted context, providers (mock + OpenAI-compatible), verification gate, evidence bundle, CLI + demo | `foundry demo` fixes code and tests verify it; unit tests green |
 | 2 ✅ | Patch engine v2: multi-file atomic patches, fuzzy anchor recovery, undo stack | Failed patch leaves workspace untouched; undo restores byte-exact |
 | 3 ✅ | Test intelligence: discover test commands per stack, run only affected tests, flaky-test detection | Affected-test selection proven on a fixture repo |
-| 4 | Git worktree isolation: each task in its own worktree/branch, diff review, PR-ready summary | Parallel tasks don't collide; branch diff clean |
+| 4 ✅ | Git worktree isolation: each task in its own worktree/branch, diff review, PR-ready summary | Parallel tasks don't collide; branch diff clean |
 | 5 | Multi-agent roles: planner / coder / reviewer with separate budgets and policies | Reviewer can block a bad patch in an end-to-end fixture |
 | 6 | Model routing: cheap model for search/read, strong model for patch/review; cost ledger per role | Ledger shows per-role spend; routing rules unit-tested |
 | 7 | Persistent memory: repo facts, past decisions, failure lessons — retrieved by relevance, capped | Second run on same repo uses stored facts, measurably fewer steps |

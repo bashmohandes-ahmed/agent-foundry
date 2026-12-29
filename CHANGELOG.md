@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.5.0 — Day 4: git worktree isolation
+- One task, one worktree, one branch: `foundry worktree
+  create|list|diff|summary|commit|remove|prune` and
+  `foundry run --worktree --base <ref>`. Each task gets a linked
+  worktree on `foundry/<slug>` pinned to a base commit; the main
+  checkout is never touched, parallel tasks editing the same file
+  cannot collide, and concurrent creators are serialised by a lock
+  in the git common dir (distinct ids/branches/paths, proven by a
+  threaded test). A dirty main checkout is reported in the creation
+  result and never carried into the task.
+- Diff review against the pinned base covers committed, staged,
+  unstaged and untracked changes with per-file stats (`.foundry/`
+  excluded, truncation flagged). PR-ready summary: title, changes,
+  commits, totals, `git merge-tree` merge check with conflicted
+  files named; verification stated only when the operator supplies
+  it — never invented.
+- Safe lifecycle: commit refuses secret-like paths and never stages
+  `.foundry/`; remove refuses dirty worktrees and unmerged-branch
+  deletion unless forced; a vanished directory reports `missing`.
+  Agent evidence carries the worktree identity; read-only
+  `worktree_status` tool works in every policy mode.
+  Docs: `docs/WORKTREES.md`, ADR 0005. 24 new tests (105 total).
+
 ## 0.4.0 — Day 3: test intelligence
 - Discovery: test commands per stack from repo evidence (Node
   scripts/package-manager/jest-vitest-mocha, Python pytest-vs-unittest,

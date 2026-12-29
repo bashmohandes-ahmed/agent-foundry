@@ -33,6 +33,8 @@ foundry patch-history .      # list undo/redo transactions
 foundry tests discover .     # test commands per stack, with evidence
 foundry tests affected . --changed src/calc.py   # only affected tests
 foundry tests run . --changed src/calc.py --repeats 3  # flake check
+foundry worktree create "Fix auth" --path . --base main  # isolated task branch
+foundry worktree summary fix-auth --path .        # PR-ready summary
 ```
 
 ## Run a real task
@@ -119,16 +121,32 @@ verified** (exit 3), with per-test history in
 it never satisfies the verification gate. See
 [docs/TEST_INTELLIGENCE.md](docs/TEST_INTELLIGENCE.md).
 
+## Worktree isolation
+
+Every task can run in its own linked git worktree on its own
+`foundry/<slug>` branch, pinned to a base commit (`foundry run
+--worktree`, or `foundry worktree create|list|diff|summary|commit|
+remove|prune`). The main checkout is never touched, parallel tasks
+editing the same file cannot collide, and concurrent creators are
+serialised so ids/branches/paths never clash. Diff review against
+the pinned base covers committed and uncommitted work plus
+untracked files; the PR-ready summary includes a `git merge-tree`
+merge check with conflicts named, and states verification only when
+the operator supplies it. Commit refuses secret-like paths; remove
+refuses dirty worktrees and unmerged-branch deletion unless forced.
+See [docs/WORKTREES.md](docs/WORKTREES.md).
+
 ## Status
 
-Day 3 of a 15-day build (see [ROADMAP.md](ROADMAP.md)): core loop, policy,
+Day 4 of a 15-day build (see [ROADMAP.md](ROADMAP.md)): core loop, policy,
 event log, indexer, context packer, providers, CLI, the Software Engineer
 Lab, the 7 review gates + full-system builder, the patch engine v2
-(atomic multi-file patches, fuzzy anchors, byte-exact undo), and test
-intelligence (discovery, affected-test selection, flaky detection) are
-working — 81 tests green. Worktree isolation, multi-agent roles, a web
-UI, and the benchmark harness land in the following days — each day
-ships tested, working code.
+(atomic multi-file patches, fuzzy anchors, byte-exact undo), test
+intelligence (discovery, affected-test selection, flaky detection), and
+git worktree isolation (one task, one worktree, one branch; diff review
+and PR-ready summaries) are working — 105 tests green. Multi-agent
+roles, a web UI, and the benchmark harness land in the following
+days — each day ships tested, working code.
 
 ## Author
 
