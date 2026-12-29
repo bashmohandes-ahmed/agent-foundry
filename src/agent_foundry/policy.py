@@ -67,7 +67,7 @@ class Policy:
     def classify(self, tool: str, args: dict) -> Verdict:
         if tool in {"read_file", "list_files", "search", "index", "git_status",
                     "git_diff", "patch_history", "discover_tests",
-                    "affected_tests"}:
+                    "affected_tests", "worktree_status"}:
             path = str(args.get("path", ""))
             for changed in args.get("changed") or []:
                 changed = str(changed)

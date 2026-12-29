@@ -3,7 +3,8 @@
 # or distribution without prior written permission.
 
 """foundry CLI: demo / index / run / replay / lab / gates / build /
-undo / tests (discover / affected / run / flaky)."""
+undo / tests (discover / affected / run / flaky) /
+worktree (create / list / diff / summary / commit / remove / prune)."""
 from __future__ import annotations
 
 import argparse
@@ -24,6 +25,7 @@ from .test_intel import (discover_stacks, flaky_from_history,
                          git_changed_files, load_history,
                          run_test_plan, select_affected)
 from .workspace import Workspace, WorkspaceError
+from .worktrees import WorktreeError, WorktreeManager
 
 
 def _demo() -> int:
@@ -110,7 +112,7 @@ def _lab(args) -> int:
 def _gates(args) -> int:
     ctx = GateContext(root=Path(args.path), brief=args.brief,
                       acceptance=args.accept or ["verified before production"],
-                      verify_command=args.verify)
+                      verify_command=args.verify, task_worktree=task_worktree)
     verdict = run_gates(ctx)
     for r in verdict.results:
         print(f"{'PASS' if r.passed else 'FAIL'}  {r.gate:14s} ({r.role})"
@@ -199,6 +201,66 @@ def _tests(args) -> int:
     return {"stable_pass": 0, "flaky": 3}.get(assessment["status"], 1)
 
 
+def _worktree(args) -> int:
+    try:
+        mgr = WorktreeManager(Path(args.path))
+        cmd = args.worktree_cmd
+        if cmd == "create":
+            wt = mgr.create(args.task, base_ref=args.base)
+            print(json.dumps(wt.to_dict(), indent=2))
+            if wt.base_dirty:
+                print("note: main checkout had uncommitted changes "
+                      f"({', '.join(wt.base_dirty)}); they were NOT "
+                      "carried into the task worktree", file=sys.stderr)
+            return 0
+        if cmd == "list":
+            entries = mgr.list(include_removed=args.all)
+            if args.json:
+                print(json.dumps(entries, indent=2))
+            elif not entries:
+                print("no task worktrees")
+            for e in entries:
+                print(f"{e['id']:32s} {e['status']:8s} {e['branch']}  {e['path']}")
+            return 0
+        if cmd == "diff":
+            review = mgr.diff(args.id)
+            if args.json:
+                print(json.dumps(review, indent=2))
+            else:
+                print(f"{review['branch']} vs {review['base_ref']} "
+                      f"({review['base_commit'][:12]}): "
+                      f"+{review['insertions']} / -{review['deletions']} "
+                      f"in {len(review['files'])} file(s), "
+                      f"{len(review['commits_ahead'])} commit(s) ahead")
+                print(review["diff"] or "(no changes)")
+                if review["diff_truncated"]:
+                    print("[diff truncated]")
+            return 0
+        if cmd == "summary":
+            summary = mgr.summary(args.id, verification=args.verification)
+            if args.json:
+                print(json.dumps(summary, indent=2))
+            else:
+                print(f"# {summary['title']}\n")
+                print(summary["body_markdown"])
+            return 0
+        if cmd == "commit":
+            print(json.dumps(mgr.commit(args.id, args.message), indent=2))
+            return 0
+        if cmd == "remove":
+            print(json.dumps(mgr.remove(
+                args.id, force=args.force,
+                delete_branch=args.delete_branch), indent=2))
+            return 0
+        if cmd == "prune":
+            print(json.dumps(mgr.prune(), indent=2))
+            return 0
+    except WorktreeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    return 2
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="foundry", description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -217,6 +279,12 @@ def main(argv: list[str] | None = None) -> int:
                        help="command that must pass after the last write")
     p_run.add_argument("--max-steps", type=int, default=40)
     p_run.add_argument("--max-tokens", type=int, default=200_000)
+    p_run.add_argument("--worktree", action="store_true",
+                       help="run the task in an isolated git worktree on "
+                            "its own foundry/<slug> branch (main checkout "
+                            "untouched); the worktree is kept for review")
+    p_run.add_argument("--base", default="HEAD",
+                       help="base ref for --worktree (default HEAD)")
     p_lab = sub.add_parser("lab", help="software engineer lab: planner/coder/"
                                        "reviewer/tester pipeline + scoring")
     lab_sub = p_lab.add_subparsers(dest="lab_cmd", required=True)
@@ -271,10 +339,49 @@ def main(argv: list[str] | None = None) -> int:
             p_t.add_argument("--timeout", type=int, default=300)
         if name == "flaky":
             p_t.add_argument("--window", type=int, default=20)
+    p_wt = sub.add_parser(
+        "worktree", help="git worktree isolation: one task, one "
+                         "worktree, one branch")
+    wt_sub = p_wt.add_subparsers(dest="worktree_cmd", required=True)
+    p_wt_create = wt_sub.add_parser("create", help="create a task worktree")
+    p_wt_create.add_argument("task")
+    p_wt_create.add_argument("--path", default=".",
+                             help="main repository checkout")
+    p_wt_create.add_argument("--base", default="HEAD")
+    for name, help_text in (
+            ("list", "list task worktrees"),
+            ("diff", "diff review vs the pinned base commit"),
+            ("summary", "PR-ready summary (title + markdown body)"),
+            ("commit", "commit all worktree changes (secrets refused)"),
+            ("remove", "remove a task worktree"),
+            ("prune", "prune stale registrations, report missing")):
+        p_w = wt_sub.add_parser(name, help=help_text)
+        if name not in {"list", "prune"}:
+            p_w.add_argument("id", help="task id or foundry/<slug> branch")
+        p_w.add_argument("--path", default=".",
+                         help="main repository checkout")
+        if name in {"list", "diff", "summary"}:
+            p_w.add_argument("--json", action="store_true")
+        if name == "list":
+            p_w.add_argument("--all", action="store_true",
+                             help="include removed worktrees")
+        if name == "summary":
+            p_w.add_argument("--verification", default=None,
+                             help="verification actually performed; "
+                                  "omitted means the summary says so")
+        if name == "commit":
+            p_w.add_argument("-m", "--message", required=True)
+        if name == "remove":
+            p_w.add_argument("--force", action="store_true",
+                             help="discard uncommitted changes / "
+                                  "unmerged branch")
+            p_w.add_argument("--delete-branch", action="store_true")
     p_replay = sub.add_parser("replay", help="print a session log")
     p_replay.add_argument("path", help="workspace path (reads .foundry/session.jsonl)")
     args = parser.parse_args(argv)
 
+    if args.cmd == "worktree":
+        return _worktree(args)
     if args.cmd == "tests":
         return _tests(args)
     if args.cmd == "gates":
@@ -314,12 +421,24 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "run":
         def approver(what: str, risk, mode: str) -> bool:
             return input(f"[approve {risk.value}] {what} ? [y/N] ").lower() == "y"
-        agent = Agent(Path(args.path),
+        run_path, task_worktree = Path(args.path), None
+        if args.worktree:
+            try:
+                wt = WorktreeManager(run_path).create(args.task,
+                                                      base_ref=args.base)
+            except WorktreeError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 1
+            run_path, task_worktree = Path(wt.path), wt.to_dict()
+            print(f"isolated worktree: {wt.path} on {wt.branch} "
+                  f"(base {wt.base_ref} {wt.base_commit[:12]}); "
+                  "kept for review", file=sys.stderr)
+        agent = Agent(run_path,
                       OpenAICompatible(model=args.model, base_url=args.base_url),
                       policy=Policy(mode=args.mode, approver=approver),
                       budget=Budget(max_steps=args.max_steps,
                                     max_tokens=args.max_tokens),
-                      verify_command=args.verify)
+                      verify_command=args.verify, task_worktree=task_worktree)
         result = agent.run(args.task)
         print(json.dumps({"status": result.status, "summary": result.summary,
                           "steps": result.steps, "tokens": result.tokens,

@@ -25,6 +25,7 @@ from .policy import Decision, Policy
 from .test_intel import (discover_stacks, run_test_plan,
                          select_affected)
 from .workspace import Workspace, WorkspaceError
+from .worktrees import WorktreeError, WorktreeManager
 
 
 @dataclass
@@ -50,7 +51,8 @@ class Result:
 class Agent:
     def __init__(self, workspace: Path, provider, policy: Policy | None = None,
                  budget: Budget | None = None, verify_command: str | None = None,
-                 session_dir: Path | None = None):
+                 session_dir: Path | None = None,
+                 task_worktree: dict | None = None):
         self.ws = Workspace(workspace)
         self.provider = provider
         self.policy = policy or Policy(mode="approve")
@@ -60,6 +62,17 @@ class Agent:
         self.log = EventLog(Path(session_dir) / "session.jsonl")
         self._dirty_since_verify = False
         self._test_reports: list[dict] = []
+        # Day 4 isolation: when the agent runs in a task worktree, its
+        # identity (branch/base) rides in the evidence bundle. Fall back
+        # to the metadata the worktree manager left in .foundry/.
+        self.task_worktree = task_worktree
+        if self.task_worktree is None:
+            meta = self.ws.root / ".foundry" / "task.json"
+            if meta.is_file():
+                try:
+                    self.task_worktree = json.loads(meta.read_text())
+                except (OSError, json.JSONDecodeError):
+                    self.task_worktree = None
         self._verified = verify_command is None
 
     # -- tool dispatch -------------------------------------------------
@@ -135,6 +148,18 @@ class Agent:
                 if self._verified:
                     self._dirty_since_verify = False
             return result
+        if tool == "worktree_status":
+            if not self.task_worktree:
+                raise WorkspaceError(
+                    "not running in a task worktree (no .foundry/task.json)")
+            try:
+                mgr = WorktreeManager(Path(self.task_worktree["repo"]))
+                review = mgr.diff(self.task_worktree["id"])
+            except (WorktreeError, KeyError) as exc:
+                raise WorkspaceError(str(exc)) from exc
+            return {k: review[k] for k in
+                    ("id", "branch", "base_ref", "commits_ahead", "files",
+                     "insertions", "deletions", "dirty_files")}
         if tool == "git_status":
             return {"status": ws.git("status", "--short")}
         if tool == "git_diff":
@@ -205,6 +230,9 @@ class Agent:
             "chain": self.log.verify()[1],
             "test_intelligence": self._test_reports[-1]
             if self._test_reports else None,
+            "worktree": ({k: self.task_worktree.get(k) for k in
+                          ("id", "branch", "path", "base_ref", "base_commit")}
+                         if self.task_worktree else None),
         }
         return Result(status=status, summary=summary, steps=step,
                       tokens=self.budget.spent_tokens, evidence=evidence)
