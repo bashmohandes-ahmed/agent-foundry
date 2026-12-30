@@ -2,9 +2,10 @@
 # Proprietary software - see LICENSE. No use, copying, modification,
 # or distribution without prior written permission.
 
-"""foundry CLI: demo / index / run / replay / lab / gates / build /
-undo / tests (discover / affected / run / flaky) /
-worktree (create / list / diff / summary / commit / remove / prune)."""
+"""foundry CLI: demo / index / run [--team] / replay / lab / gates /
+build / undo / tests (discover / affected / run / flaky) /
+worktree (create / list / diff / summary / commit / remove / prune) /
+team (roles / demo: planner-coder-reviewer with separate budgets)."""
 from __future__ import annotations
 
 import argparse
@@ -20,6 +21,7 @@ from .events import EventLog
 from .indexer import index_workspace, rank_files
 from .lab import Experiment, Lab, builtin_experiments
 from .policy import Policy
+from .roles import DEFAULT_ROLES, Team, role_system_prompt
 from .providers import MockProvider, OpenAICompatible
 from .test_intel import (discover_stacks, flaky_from_history,
                          git_changed_files, load_history,
@@ -59,6 +61,84 @@ def _demo() -> int:
     print(f"chain     : {result.evidence['chain']}")
     print("git_status: " + result.evidence["git_status"])
     return 0 if result.status == "done" and result.evidence["verified"] else 1
+
+
+def _team_demo() -> int:
+    """Offline proof: reviewer blocks a hardcoded patch that passes
+    the tests, coder revises, reviewer approves. Separate budgets
+    and read-only planner/reviewer throughout."""
+    root = Path(tempfile.mkdtemp(prefix="foundry-team-"))
+    (root / "calc.py").write_text(
+        "def add(a, b):\n    return a - b  # bug: subtracts\n")
+    (root / "test_calc.py").write_text(
+        "import unittest\nfrom calc import add\n\n\n"
+        "class T(unittest.TestCase):\n"
+        "    def test_add(self):\n"
+        "        self.assertEqual(add(2, 3), 5)\n")
+    plan = json.dumps({
+        "steps": ["fix add() to return a + b", "run the tests"],
+        "files": ["calc.py"],
+        "acceptance": ["add(2, 3) == 5 for general inputs"],
+        "risks": ["hardcoding the test expectation"]})
+    providers = {
+        "planner": MockProvider([
+            {"tool": "read_file", "args": {"path": "calc.py"}},
+            {"tool": "finish", "args": {"summary": plan}}]),
+        "coder": MockProvider([
+            {"tool": "patch_file", "args": {
+                "path": "calc.py", "old": "return a - b  # bug: subtracts",
+                "new": "return 5  # hardcoded"}},
+            {"tool": "run_command",
+             "args": {"command": "python3 -m unittest -q"}},
+            {"tool": "finish", "args": {"summary": "tests pass"}},
+            {"tool": "patch_file", "args": {
+                "path": "calc.py", "old": "return 5  # hardcoded",
+                "new": "return a + b"}},
+            {"tool": "run_command",
+             "args": {"command": "python3 -m unittest -q"}},
+            {"tool": "finish", "args": {"summary": "add() adds"}},
+        ]),
+        "reviewer": MockProvider([
+            {"tool": "submit_review", "args": {
+                "verdict": "block",
+                "summary": "hardcoded to the test input",
+                "findings": [{"severity": "blocking",
+                              "file": "calc.py",
+                              "message": "return 5 hardcodes the test "
+                                         "expectation; return a + b"}]}},
+            {"tool": "submit_review", "args": {
+                "verdict": "approve",
+                "summary": "general fix, in scope, verified",
+                "findings": []}},
+        ]),
+    }
+    team = Team(root, providers, operator_policy=Policy(mode="auto"),
+                verify_command="python3 -m unittest -q")
+    result = team.run("Fix add() in calc.py so the tests pass")
+    print(f"workspace : {root}")
+    print(f"status    : {result.status} in {result.rounds} round(s)")
+    for review in result.reviews:
+        print(f"review r{review['round']}: {review['verdict']} — "
+              f"{review['summary']}")
+    for role, spent in result.ledger.items():
+        print(f"{role:9s} : {spent['steps']}/{spent['max_steps']} steps, "
+              f"{spent['tokens']}/{spent['max_tokens']} tokens, "
+              f"policy={spent['policy_mode']}")
+    print(f"verified  : {result.evidence['verified']}")
+    print(f"chain     : {result.evidence['chain']}")
+    return 0 if result.status == "done" and result.rounds == 2 else 1
+
+
+def _team(args) -> int:
+    if args.team_cmd == "demo":
+        return _team_demo()
+    for spec in DEFAULT_ROLES.values():
+        print(f"{spec.name:9s} policy={spec.policy_mode:8s} "
+              f"budget={spec.default_steps} steps/"
+              f"{spec.default_tokens} tokens")
+        print(f"{'':9s} {spec.purpose}")
+        print(f"{'':9s} tools: {', '.join(spec.tools)}")
+    return 0
 
 
 def _lab(args) -> int:
@@ -112,7 +192,7 @@ def _lab(args) -> int:
 def _gates(args) -> int:
     ctx = GateContext(root=Path(args.path), brief=args.brief,
                       acceptance=args.accept or ["verified before production"],
-                      verify_command=args.verify, task_worktree=task_worktree)
+                      verify_command=args.verify)
     verdict = run_gates(ctx)
     for r in verdict.results:
         print(f"{'PASS' if r.passed else 'FAIL'}  {r.gate:14s} ({r.role})"
@@ -285,6 +365,12 @@ def main(argv: list[str] | None = None) -> int:
                             "untouched); the worktree is kept for review")
     p_run.add_argument("--base", default="HEAD",
                        help="base ref for --worktree (default HEAD)")
+    p_run.add_argument("--team", action="store_true",
+                       help="planner/coder/reviewer roles with "
+                            "separate budgets and policies; reviewer "
+                            "can block the patch (Day 5)")
+    p_run.add_argument("--max-revisions", type=int, default=2,
+                       help="reviewer-block revision rounds for --team")
     p_lab = sub.add_parser("lab", help="software engineer lab: planner/coder/"
                                        "reviewer/tester pipeline + scoring")
     lab_sub = p_lab.add_subparsers(dest="lab_cmd", required=True)
@@ -376,10 +462,18 @@ def main(argv: list[str] | None = None) -> int:
                              help="discard uncommitted changes / "
                                   "unmerged branch")
             p_w.add_argument("--delete-branch", action="store_true")
+    p_team = sub.add_parser(
+        "team", help="multi-agent roles: planner / coder / reviewer")
+    team_sub = p_team.add_subparsers(dest="team_cmd", required=True)
+    team_sub.add_parser("roles", help="list roles, tools, budgets, policies")
+    team_sub.add_parser("demo", help="offline proof: reviewer blocks a "
+                                     "hardcoded patch, coder revises")
     p_replay = sub.add_parser("replay", help="print a session log")
     p_replay.add_argument("path", help="workspace path (reads .foundry/session.jsonl)")
     args = parser.parse_args(argv)
 
+    if args.cmd == "team":
+        return _team(args)
     if args.cmd == "worktree":
         return _worktree(args)
     if args.cmd == "tests":
@@ -433,12 +527,29 @@ def main(argv: list[str] | None = None) -> int:
             print(f"isolated worktree: {wt.path} on {wt.branch} "
                   f"(base {wt.base_ref} {wt.base_commit[:12]}); "
                   "kept for review", file=sys.stderr)
+        if args.team:
+            providers = {
+                name: OpenAICompatible(
+                    model=args.model, base_url=args.base_url,
+                    system=role_system_prompt(spec))
+                for name, spec in DEFAULT_ROLES.items()}
+            team = Team(
+                run_path, providers,
+                operator_policy=Policy(mode=args.mode, approver=approver),
+                budgets={"coder": Budget(max_steps=args.max_steps,
+                                         max_tokens=args.max_tokens)},
+                verify_command=args.verify,
+                max_revisions=args.max_revisions,
+                task_worktree=task_worktree)
+            result = team.run(args.task)
+            print(json.dumps(result.to_dict(), indent=2, default=str))
+            return 0 if result.status == "done" else 1
         agent = Agent(run_path,
                       OpenAICompatible(model=args.model, base_url=args.base_url),
                       policy=Policy(mode=args.mode, approver=approver),
                       budget=Budget(max_steps=args.max_steps,
                                     max_tokens=args.max_tokens),
-                      verify_command=args.verify, task_worktree=task_worktree)
+                      verify_command=args.verify)
         result = agent.run(args.task)
         print(json.dumps({"status": result.status, "summary": result.summary,
                           "steps": result.steps, "tokens": result.tokens,

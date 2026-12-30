@@ -52,7 +52,8 @@ class Agent:
     def __init__(self, workspace: Path, provider, policy: Policy | None = None,
                  budget: Budget | None = None, verify_command: str | None = None,
                  session_dir: Path | None = None,
-                 task_worktree: dict | None = None):
+                 task_worktree: dict | None = None,
+                 role: str | None = None):
         self.ws = Workspace(workspace)
         self.provider = provider
         self.policy = policy or Policy(mode="approve")
@@ -74,6 +75,11 @@ class Agent:
                 except (OSError, json.JSONDecodeError):
                     self.task_worktree = None
         self._verified = verify_command is None
+        # Day 5: role identity tags every event; only a reviewer
+        # phase may end with a submit_review verdict (enforced by
+        # RolePolicy before dispatch, re-checked here).
+        self.role = role
+        self.review_submission: dict | None = None
 
     # -- tool dispatch -------------------------------------------------
     def _dispatch(self, tool: str, args: dict) -> dict:
@@ -160,6 +166,17 @@ class Agent:
             return {k: review[k] for k in
                     ("id", "branch", "base_ref", "commits_ahead", "files",
                      "insertions", "deletions", "dirty_files")}
+        if tool == "submit_review":
+            if self.role != "reviewer":
+                raise WorkspaceError(
+                    "submit_review belongs to the reviewer role only")
+            from .roles import RoleError, parse_review
+            try:
+                self.review_submission = parse_review(args)
+            except RoleError as exc:
+                raise WorkspaceError(str(exc)) from exc
+            return {"recorded": True,
+                    "verdict": self.review_submission["verdict"]}
         if tool == "git_status":
             return {"status": ws.git("status", "--short")}
         if tool == "git_diff":
@@ -170,7 +187,8 @@ class Agent:
     def run(self, task: str) -> Result:
         idx = index_workspace(self.ws)
         self.log.append("task_started", {
-            "task": task, "provider": getattr(self.provider, "name", "?"),
+            "task": task, "role": self.role,
+            "provider": getattr(self.provider, "name", "?"),
             "mode": self.policy.mode, "relevant_files": rank_files(idx, task)})
         history: list[dict] = [{"task": task, "relevant": rank_files(idx, task)}]
         status, summary, step = "budget_exhausted", "step budget reached", 0
@@ -185,7 +203,7 @@ class Agent:
             action = reply.action
             tool, args = action.get("tool", ""), action.get("args", {}) or {}
             self.log.append("action_proposed", {
-                "step": step, "tool": tool,
+                "step": step, "tool": tool, "role": self.role,
                 "thought": str(action.get("thought", ""))[:500],
                 "tokens": reply.input_tokens + reply.output_tokens})
 
@@ -219,6 +237,14 @@ class Agent:
                                      if len(json.dumps(obs, default=str)) > 6000
                                      else json.dumps(obs, default=str))})
             history.append({"tool": tool, "observation": obs})
+            if tool == "submit_review" and self.review_submission:
+                status = "done"
+                summary = (f"review "
+                           f"{self.review_submission['verdict']}: "
+                           f"{self.review_submission['summary']}")
+                self.log.append("review_submitted", {
+                    "role": self.role, **self.review_submission})
+                break
 
         evidence = {
             "git_status": self.ws.git("status", "--short"),
@@ -230,6 +256,8 @@ class Agent:
             "chain": self.log.verify()[1],
             "test_intelligence": self._test_reports[-1]
             if self._test_reports else None,
+            "role": self.role,
+            "review": self.review_submission,
             "worktree": ({k: self.task_worktree.get(k) for k in
                           ("id", "branch", "path", "base_ref", "base_commit")}
                          if self.task_worktree else None),

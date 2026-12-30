@@ -35,7 +35,9 @@ undo_patch{force}, redo_patch{force}, patch_history{},
 discover_tests{}, affected_tests{changed:[paths]},
 run_tests{changed:[paths],full,repeats} (affected-only pass
 is feedback, not verification; flaky never counts as green),
-run_command{command}, git_status{}, git_diff{}, finish{summary}.
+run_command{command}, git_status{}, git_diff{},
+submit_review{verdict,summary,findings} (reviewer role only),
+finish{summary}.
 Rules: read before you patch; patch with exact unique anchors (a unique
 fuzzy anchor may recover, ambiguity always fails); prefer one
 apply_patch for multi-file changes; run the
@@ -63,10 +65,12 @@ class OpenAICompatible:
     base_url: str = "https://api.openai.com/v1"
     api_key_env: str = "OPENAI_API_KEY"
     name: str = field(default="openai-compatible")
+    system: str | None = None  # per-role prompt (Day 5); default SYSTEM
 
     def next(self, task: str, history: list[dict]) -> Reply:
         key = os.environ.get(self.api_key_env, "")
-        messages = [{"role": "system", "content": SYSTEM},
+        messages = [{"role": "system",
+                      "content": self.system or SYSTEM},
                     {"role": "user", "content": f"Task: {task}"}]
         for h in history[-30:]:
             messages.append({"role": "user", "content": json.dumps(h)[:6000]})
