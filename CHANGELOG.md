@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.6.0 — Day 5: multi-agent roles
+- Planner / coder / reviewer with engine-enforced separation:
+  tool allowlists checked before the base policy, planner and
+  reviewer forced to observe mode (read-only) whatever the
+  operator mode, only the coder writes/executes, only the
+  reviewer may `submit_review`. Per-role step/token budgets,
+  cumulative across revision rounds, with a per-role ledger in
+  the evidence.
+- Planner must finish with a validated JSON plan (steps, file
+  scope, acceptance, risks); prose plans recorded unstructured
+  with no scope. Reviewer judges the measured snapshot diff
+  (non-git and untracked files included), not the coder's
+  summary; blocking verdicts return findings to the coder for
+  bounded revisions (`--max-revisions`), exhausted revisions end
+  `blocked_by_reviewer` even with green tests, and no verdict
+  ends `reviewer_inconclusive` — an unreviewed patch is never
+  done.
+- Deterministic guardrails override a model approve: secret-like
+  content in added lines (value never echoed), deleted test
+  file, out-of-scope change, empty diff, unverified coder
+  result. Approve-with-blocking-finding coerces to block.
+- CLI: `foundry team roles|demo` (offline proof: hardcoded patch
+  blocked, revised, approved), `foundry run --team` composing
+  with `--worktree`; per-role system prompts; one hash-chained
+  log with role-tagged events. Also fixed a Day-4 regression
+  that crashed `foundry gates` with a NameError.
+  Docs: `docs/MULTI_AGENT.md`, ADR 0006. 25 new tests (130 total).
+
 ## 0.5.0 — Day 4: git worktree isolation
 - One task, one worktree, one branch: `foundry worktree
   create|list|diff|summary|commit|remove|prune` and

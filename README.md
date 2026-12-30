@@ -35,6 +35,8 @@ foundry tests affected . --changed src/calc.py   # only affected tests
 foundry tests run . --changed src/calc.py --repeats 3  # flake check
 foundry worktree create "Fix auth" --path . --base main  # isolated task branch
 foundry worktree summary fix-auth --path .        # PR-ready summary
+foundry team demo      # planner/coder/reviewer: reviewer blocks a bad patch
+foundry team roles     # role tools, budgets, policies
 ```
 
 ## Run a real task
@@ -136,17 +138,38 @@ the operator supplies it. Commit refuses secret-like paths; remove
 refuses dirty worktrees and unmerged-branch deletion unless forced.
 See [docs/WORKTREES.md](docs/WORKTREES.md).
 
+## Multi-agent roles
+
+`foundry run --team` splits a run into **planner / coder /
+reviewer** with separation enforced by the engine: planner and
+reviewer are read-only (observe policy forced, whatever the
+operator mode), the coder is the only writer and still faces the
+verification gate, and only the reviewer may `submit_review`.
+Each role has its own step/token budget, cumulative across
+revision rounds. The planner's JSON plan declares the file scope;
+the reviewer judges the measured snapshot diff — not the coder's
+summary — and a blocking verdict sends findings back to the coder
+for bounded revisions. Still blocked means `blocked_by_reviewer`,
+never done, even with green tests. Deterministic guardrails
+(secret-like added content, deleted test file, out-of-scope
+change, empty diff, unverified result) override a model approve.
+`foundry team demo` proves it offline: a hardcoded patch that
+passes the tests is blocked, revised, then approved. See
+[docs/MULTI_AGENT.md](docs/MULTI_AGENT.md).
+
 ## Status
 
-Day 4 of a 15-day build (see [ROADMAP.md](ROADMAP.md)): core loop, policy,
+Day 5 of a 15-day build (see [ROADMAP.md](ROADMAP.md)): core loop, policy,
 event log, indexer, context packer, providers, CLI, the Software Engineer
 Lab, the 7 review gates + full-system builder, the patch engine v2
 (atomic multi-file patches, fuzzy anchors, byte-exact undo), test
 intelligence (discovery, affected-test selection, flaky detection), and
 git worktree isolation (one task, one worktree, one branch; diff review
-and PR-ready summaries) are working — 105 tests green. Multi-agent
-roles, a web UI, and the benchmark harness land in the following
-days — each day ships tested, working code.
+and PR-ready summaries), and multi-agent roles (planner/coder/
+reviewer with separate budgets and policies; the reviewer can block
+a patch) are working — 130 tests green. Model routing, a web UI,
+and the benchmark harness land in the following days — each day
+ships tested, working code.
 
 ## Author
 
