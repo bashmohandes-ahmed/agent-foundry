@@ -6,7 +6,9 @@
 lab / gates / build / undo / tests (discover / affected / run /
 flaky) / worktree (create / list / diff / summary / commit / remove /
 prune) / team (roles / demo) / routing (rules / explain / demo:
-cheap research, strong write/review, per-role cost ledger)."""
+cheap research, strong write/review, per-role cost ledger) /
+memory (list / add / search / forget / stats / demo: repo facts,
+decisions, failure lessons retrieved by relevance, capped)."""
 from __future__ import annotations
 
 import argparse
@@ -21,6 +23,7 @@ from .gates import GateContext, run_gates
 from .events import EventLog
 from .indexer import index_workspace, rank_files
 from .lab import Experiment, Lab, builtin_experiments
+from .memory import KINDS, MemoryError, MemoryStore
 from .policy import Policy
 from .roles import DEFAULT_ROLES, Team, role_system_prompt
 from .routing import (CHEAP, STRONG, ROUTING_RULES, CostLedger,
@@ -264,6 +267,142 @@ def _routed_factory(args):
                              base_url=args.base_url, system=system),
             cheap_spec, strong_spec, ledger=ledger, role=role)
     return make, ledger
+
+
+class _MemoryAwareProvider:
+    """Demo provider: if stored memory in the history names the
+    fix, patch immediately; otherwise explore first. Deterministic
+    and offline — it measures what memory saves, nothing more."""
+
+    name = "memory-aware-mock"
+
+    def __init__(self):
+        self._queue: list[dict] | None = None
+
+    def next(self, task, history):
+        from .providers import Reply
+        if self._queue is None:
+            blob = json.dumps(history, default=str)
+            patch = {"tool": "patch_file", "args": {
+                "path": "calc.py",
+                "old": "return a - b  # bug: subtracts",
+                "new": "return a + b"}}
+            verify = {"tool": "run_command", "args": {
+                "command": "python3 -m unittest -q"}}
+            finish = {"tool": "finish", "args": {
+                "summary": "add() adds; verified"}}
+            if "return a + b" in blob and "memory" in blob:
+                self._queue = [patch, verify, finish]
+            else:
+                self._queue = [
+                    {"tool": "read_file", "args": {"path": "calc.py"}},
+                    {"tool": "search", "args": {"query": "return a"}},
+                    {"tool": "remember", "args": {
+                        "kind": "fact",
+                        "text": "calc.py add() must return a + b; "
+                                "verify with python3 -m unittest -q",
+                        "tags": ["calc", "add"],
+                        "files": ["calc.py"]}},
+                    patch, verify, finish]
+        return Reply(self._queue.pop(0), input_tokens=100,
+                     output_tokens=32, model=self.name)
+
+
+def _memory_demo() -> int:
+    """Offline proof: run 1 explores and remembers; the bug is
+    reintroduced; run 2 retrieves the stored fact and finishes
+    verified in measurably fewer steps."""
+    root = Path(tempfile.mkdtemp(prefix="foundry-memory-"))
+    broken = "def add(a, b):\n    return a - b  # bug: subtracts\n"
+    (root / "calc.py").write_text(broken)
+    (root / "test_calc.py").write_text(
+        "import unittest\nfrom calc import add\n\n\n"
+        "class T(unittest.TestCase):\n"
+        "    def test_add(self):\n"
+        "        self.assertEqual(add(2, 3), 5)\n")
+    task = "Fix add() in calc.py so the tests pass"
+    first = Agent(root, _MemoryAwareProvider(),
+                  policy=Policy(mode="auto"),
+                  verify_command="python3 -m unittest -q").run(task)
+    (root / "calc.py").write_text(broken)   # same bug, second run
+    second = Agent(root, _MemoryAwareProvider(),
+                   policy=Policy(mode="auto"),
+                   verify_command="python3 -m unittest -q").run(task)
+    retrieved = second.evidence["memory"]["retrieved"]
+    print(f"workspace : {root}")
+    print(f"run 1     : {first.status} in {first.steps} steps "
+          f"(explored, remembered "
+          f"{len(first.evidence['memory']['stored'])} entries)")
+    print(f"run 2     : {second.status} in {second.steps} steps "
+          f"(retrieved {len(retrieved)} memor"
+          f"{'y' if len(retrieved) == 1 else 'ies'}: "
+          f"{', '.join(r['id'] for r in retrieved)})")
+    print(f"steps saved: {first.steps - second.steps} "
+          f"({first.steps} -> {second.steps}), both verified: "
+          f"{first.evidence['verified'] and second.evidence['verified']}")
+    print(f"chain     : {second.evidence['chain']}")
+    ok = (first.status == second.status == "done"
+          and first.evidence["verified"]
+          and second.evidence["verified"]
+          and retrieved and second.steps < first.steps)
+    return 0 if ok else 1
+
+
+def _memory(args) -> int:
+    if args.memory_cmd == "demo":
+        return _memory_demo()
+    root = Path(args.path)
+    store = MemoryStore(root / ".foundry" / "memory.json", root=root)
+    try:
+        if args.memory_cmd == "add":
+            result = store.add(args.kind, args.text, tags=args.tag,
+                               files=args.file, key=args.key,
+                               source="operator")
+            entry = result["entry"]
+            print(f"{'stored' if result['created'] else 'reinforced'} "
+                  f"{entry['id']} [{entry['kind']}] {entry['text']}")
+            if result["superseded"]:
+                print(f"superseded: {', '.join(result['superseded'])}")
+            if result["pruned"]:
+                print(f"pruned (cap): {', '.join(result['pruned'])}")
+            return 0
+        if args.memory_cmd == "forget":
+            gone = store.forget(args.id)
+            print(f"forgot {gone['id']} [{gone['kind']}] {gone['text']}")
+            return 0
+        if args.memory_cmd == "stats":
+            print(json.dumps(store.stats(), indent=2))
+            return 0
+        if args.memory_cmd == "search":
+            hits = store.search(args.query, max_items=args.limit,
+                                max_tokens=args.max_tokens,
+                                touch=not args.no_touch)
+            if args.json:
+                print(json.dumps(hits, indent=2))
+            elif not hits:
+                print("no relevant memory for that query")
+            for hit in hits:
+                print(f"{hit['id']} [{hit['kind']}] "
+                      f"score={hit['score']} {hit['text']}")
+                print(f"{'':14s} reasons: {', '.join(hit['reasons'])}"
+                      + (f"  STALE: {', '.join(hit['stale_files'])}"
+                         if hit["stale_files"] else ""))
+            return 0
+        entries = store.list(kind=args.kind,
+                             include_superseded=args.all)
+        if args.json:
+            print(json.dumps(entries, indent=2))
+        elif not entries:
+            print("no memory stored for this repo yet")
+        for entry in entries:
+            mark = "" if entry["status"] == "active" else " (superseded)"
+            print(f"{entry['id']} [{entry['kind']}] x"
+                  f"{entry['reinforcements']} used={entry['use_count']}"
+                  f"{mark} {entry['text']}")
+        return 0
+    except MemoryError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
 
 def _lab(args) -> int:
@@ -513,6 +652,13 @@ def main(argv: list[str] | None = None) -> int:
                        help="hard total cost cap in USD; needs "
                             "prices for both models unless "
                             "--allow-unpriced")
+    p_run.add_argument("--no-memory", action="store_true",
+                       help="disable persistent repo memory "
+                            "(Day 7) for this run")
+    p_run.add_argument("--memory-items", type=int, default=8,
+                       help="max memory entries injected per run")
+    p_run.add_argument("--memory-tokens", type=int, default=1200,
+                       help="max estimated memory tokens injected")
     p_run.add_argument("--allow-unpriced", action="store_true",
                        help="allow a cost cap while some calls are "
                             "unpriced (cap then covers known spend "
@@ -630,10 +776,52 @@ def main(argv: list[str] | None = None) -> int:
     p_explain.add_argument("--task", default="")
     p_explain.add_argument("--tool", default=None,
                            help="also classify a cheap proposal")
+    p_memory = sub.add_parser(
+        "memory", help="persistent memory: repo facts, decisions, "
+                       "failure lessons")
+    memory_sub = p_memory.add_subparsers(dest="memory_cmd",
+                                         required=True)
+    memory_sub.add_parser(
+        "demo", help="offline proof: second run uses stored facts "
+                     "in fewer steps")
+    for name, help_text in (
+            ("list", "list stored memory"),
+            ("add", "store a fact / decision / lesson"),
+            ("search", "retrieve memory relevant to a query"),
+            ("forget", "delete one entry by id (unique prefix ok)"),
+            ("stats", "store size, kinds, caps")):
+        p_m = memory_sub.add_parser(name, help=help_text)
+        p_m.add_argument("--path", default=".",
+                         help="repository checkout")
+        if name == "list":
+            p_m.add_argument("--kind", choices=list(KINDS),
+                             default=None)
+            p_m.add_argument("--all", action="store_true",
+                             help="include superseded entries")
+            p_m.add_argument("--json", action="store_true")
+        if name == "add":
+            p_m.add_argument("text")
+            p_m.add_argument("--kind", choices=list(KINDS),
+                             default="fact")
+            p_m.add_argument("--tag", action="append", default=[])
+            p_m.add_argument("--file", action="append", default=[])
+            p_m.add_argument("--key", default=None,
+                             help="same-key entry supersedes the old")
+        if name == "search":
+            p_m.add_argument("query")
+            p_m.add_argument("--limit", type=int, default=8)
+            p_m.add_argument("--max-tokens", type=int, default=1200)
+            p_m.add_argument("--no-touch", action="store_true",
+                             help="do not count this as a use")
+            p_m.add_argument("--json", action="store_true")
+        if name == "forget":
+            p_m.add_argument("id")
     p_replay = sub.add_parser("replay", help="print a session log")
     p_replay.add_argument("path", help="workspace path (reads .foundry/session.jsonl)")
     args = parser.parse_args(argv)
 
+    if args.cmd == "memory":
+        return _memory(args)
     if args.cmd == "routing":
         return _routing(args)
     if args.cmd == "team":
@@ -708,7 +896,10 @@ def main(argv: list[str] | None = None) -> int:
                                          max_tokens=args.max_tokens)},
                 verify_command=args.verify,
                 max_revisions=args.max_revisions,
-                task_worktree=task_worktree, cost_ledger=ledger)
+                task_worktree=task_worktree, cost_ledger=ledger,
+                memory=not args.no_memory,
+                memory_max_items=args.memory_items,
+                memory_max_tokens=args.memory_tokens)
             result = team.run(args.task)
             print(json.dumps(result.to_dict(), indent=2, default=str))
             return 0 if result.status == "done" else 1
@@ -717,7 +908,10 @@ def main(argv: list[str] | None = None) -> int:
                       budget=Budget(max_steps=args.max_steps,
                                     max_tokens=args.max_tokens),
                       verify_command=args.verify,
-                      task_worktree=task_worktree)
+                      task_worktree=task_worktree,
+                      memory=not args.no_memory,
+                      memory_max_items=args.memory_items,
+                      memory_max_tokens=args.memory_tokens)
         result = agent.run(args.task)
         print(json.dumps({"status": result.status, "summary": result.summary,
                           "steps": result.steps, "tokens": result.tokens,

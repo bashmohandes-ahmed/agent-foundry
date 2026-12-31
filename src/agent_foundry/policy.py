@@ -67,7 +67,8 @@ class Policy:
     def classify(self, tool: str, args: dict) -> Verdict:
         if tool in {"read_file", "list_files", "search", "index", "git_status",
                     "git_diff", "patch_history", "discover_tests",
-                    "affected_tests", "worktree_status"}:
+                    "affected_tests", "worktree_status",
+                    "recall_memory"}:
             path = str(args.get("path", ""))
             for changed in args.get("changed") or []:
                 changed = str(changed)
@@ -78,6 +79,18 @@ class Policy:
             if SECRET_PATHS.search(path):
                 return Verdict(Decision.DENY, Risk.READ, "secret-like path is never read")
             return Verdict(Decision.ALLOW, Risk.READ, "read-only")
+        if tool == "remember":
+            from .memory import KINDS, contains_secret
+            if args.get("kind", "fact") not in KINDS:
+                return Verdict(Decision.DENY, Risk.WRITE,
+                               "remember kind must be fact, decision "
+                               "or lesson")
+            if contains_secret(str(args.get("text", ""))):
+                return Verdict(Decision.DENY, Risk.WRITE,
+                               "secret-like content is never stored "
+                               "in memory (value not echoed)")
+            return self._gate(Risk.WRITE,
+                              f"remember {args.get('kind', 'fact')}")
         if tool in {"undo_patch", "redo_patch"}:
             what = tool.replace("_", " ")
             if args.get("force"):

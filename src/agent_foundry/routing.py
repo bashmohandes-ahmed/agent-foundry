@@ -63,7 +63,7 @@ STRONG = "strong"
 RESEARCH_TOOLS = frozenset({
     "list_files", "read_file", "search", "index", "git_status",
     "git_diff", "patch_history", "discover_tests", "affected_tests",
-    "worktree_status",
+    "worktree_status", "recall_memory",
 })
 
 DEFAULT_LARGE_CONTEXT_CHARS = 60_000

@@ -41,6 +41,9 @@ discover_tests{}, affected_tests{changed:[paths]},
 run_tests{changed:[paths],full,repeats} (affected-only pass
 is feedback, not verification; flaky never counts as green),
 run_command{command}, git_status{}, git_diff{},
+recall_memory{query} (stored repo facts/decisions/lessons: hints
+to verify, never proof), remember{kind:fact|decision|lesson,text,
+tags,files} (durable repo knowledge; never secrets),
 submit_review{verdict,summary,findings} (reviewer role only),
 finish{summary}.
 Rules: read before you patch; patch with exact unique anchors (a unique

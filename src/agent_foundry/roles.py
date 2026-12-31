@@ -50,16 +50,18 @@ from pathlib import Path
 
 from .agent import Agent, Budget
 from .events import EventLog
+from .memory import (DEFAULT_MAX_ITEMS, DEFAULT_MAX_TOKENS,
+                     MemoryError, MemoryStore, default_store)
 from .policy import Decision, Policy, Risk, Verdict
 from .workspace import SKIP_DIRS
 
 READ_TOOLS = (
     "list_files", "read_file", "search", "index", "git_status",
     "git_diff", "patch_history", "discover_tests", "affected_tests",
-    "worktree_status",
+    "worktree_status", "recall_memory",
 )
 WRITE_TOOLS = ("write_file", "patch_file", "apply_patch",
-               "undo_patch", "redo_patch")
+               "undo_patch", "redo_patch", "remember")
 EXEC_TOOLS = ("run_command", "run_tests")
 
 MAX_SNAPSHOT_BYTES = 1_000_000
@@ -421,7 +423,9 @@ class Team:
                  max_revisions: int = 2,
                  session_dir: Path | None = None,
                  task_worktree: dict | None = None,
-                 cost_ledger=None):
+                 cost_ledger=None, memory=True,
+                 memory_max_items: int = DEFAULT_MAX_ITEMS,
+                 memory_max_tokens: int = DEFAULT_MAX_TOKENS):
         if max_revisions < 0:
             raise RoleError("max_revisions must be >= 0")
         missing = [r for r in DEFAULT_ROLES if r not in providers]
@@ -453,6 +457,18 @@ class Team:
                     "pass one shared cost_ledger")
             cost_ledger = next(iter(found.values()), None)
         self.cost_ledger = cost_ledger
+        # Day 7: one shared repo memory across phases — the planner
+        # recalls, the coder may remember, the reviewer recalls.
+        if isinstance(memory, MemoryStore):
+            self.memory: MemoryStore | None = memory
+        elif memory:
+            self.memory = default_store(self.root, task_worktree)
+        else:
+            self.memory = None
+        self.memory_max_items = memory_max_items
+        self.memory_max_tokens = memory_max_tokens
+        self._memory_retrieved: list[dict] = []
+        self._memory_stored: list[str] = []
 
     # -- plumbing ------------------------------------------------------
     def _provider(self, role: str):
@@ -482,8 +498,13 @@ class Team:
                       else None,
                       session_dir=self.session_dir,
                       task_worktree=self.task_worktree,
-                      role=spec.name)
+                      role=spec.name,
+                      memory=self.memory if self.memory else False,
+                      memory_max_items=self.memory_max_items,
+                      memory_max_tokens=self.memory_max_tokens)
         result = agent.run(task)
+        self._memory_retrieved += agent._memory_retrieved
+        self._memory_stored += agent._memory_stored
         self._spent_steps[spec.name] += result.steps
         budget.spent_tokens = phase_budget.spent_tokens
         return agent, result
@@ -642,6 +663,27 @@ class Team:
                 rounds: int, before: dict, coder_summary: str = "",
                 coder_evidence: dict | None = None) -> TeamResult:
         measured = diff_snapshots(before, snapshot(self.root))
+        # Day 7: a reviewer block becomes failure lessons, so the
+        # next run on this repo starts knowing what was rejected.
+        if self.memory is not None and status == "blocked_by_reviewer":
+            for review in reviews:
+                for finding in review.get("findings") or []:
+                    if finding.get("severity") != "blocking":
+                        continue
+                    try:
+                        stored = self.memory.add(
+                            "lesson",
+                            "Reviewer blocked: "
+                            f"{finding.get('message', '')} "
+                            f"(task: {summary[:160]})",
+                            tags=["reviewer-block"],
+                            files=([finding["file"]]
+                                   if finding.get("file") else []),
+                            source="reviewer")
+                        self._memory_stored.append(
+                            stored["entry"]["id"])
+                    except MemoryError:
+                        pass    # memory never fails a team run
         log = EventLog(Path(self.session_dir) / "session.jsonl")
         evidence = {
             "changed_files": measured["changed_files"],
@@ -652,6 +694,15 @@ class Team:
             "coder_summary": coder_summary,
             "cost_ledger": (self.cost_ledger.summary()
                             if self.cost_ledger is not None else None),
+            "memory": ({"enabled": True,
+                        "store": str(self.memory.path),
+                        "retrieved": self._memory_retrieved,
+                        "stored": list(self._memory_stored),
+                        "active_entries":
+                            self.memory.stats()["active"]}
+                       if self.memory is not None else
+                       {"enabled": False, "retrieved": [],
+                        "stored": []}),
             "session": log.summary(),
             "chain": log.verify()[1],
             "worktree": ({k: self.task_worktree.get(k) for k in

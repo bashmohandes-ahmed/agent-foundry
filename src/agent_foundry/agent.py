@@ -21,6 +21,8 @@ from .context import pack
 from .events import EventLog
 from .executor import run_command
 from .indexer import index_workspace, rank_files
+from .memory import (DEFAULT_MAX_ITEMS, DEFAULT_MAX_TOKENS,
+                     MemoryError, MemoryStore, default_store)
 from .policy import Decision, Policy
 from .routing import CostBudgetExceeded, RoutingError
 from .test_intel import (discover_stacks, run_test_plan,
@@ -54,7 +56,10 @@ class Agent:
                  budget: Budget | None = None, verify_command: str | None = None,
                  session_dir: Path | None = None,
                  task_worktree: dict | None = None,
-                 role: str | None = None):
+                 role: str | None = None,
+                 memory=True, memory_path: Path | None = None,
+                 memory_max_items: int = DEFAULT_MAX_ITEMS,
+                 memory_max_tokens: int = DEFAULT_MAX_TOKENS):
         self.ws = Workspace(workspace)
         self.provider = provider
         self.policy = policy or Policy(mode="approve")
@@ -81,6 +86,26 @@ class Agent:
         # RolePolicy before dispatch, re-checked here).
         self.role = role
         self.review_submission: dict | None = None
+        # Day 7 persistent memory: on by default, repo-local (the
+        # main repo when running in a task worktree, so it survives
+        # worktree removal). Pass memory=False to disable, or a
+        # MemoryStore to share one across team phases.
+        if isinstance(memory, MemoryStore):
+            self.memory: MemoryStore | None = memory
+        elif memory:
+            self.memory = (MemoryStore(Path(memory_path),
+                                       root=self.ws.root)
+                           if memory_path else
+                           default_store(self.ws.root,
+                                         self.task_worktree))
+        else:
+            self.memory = None
+        self.memory_max_items = memory_max_items
+        self.memory_max_tokens = memory_max_tokens
+        self._memory_retrieved: list[dict] = []
+        self._memory_stored: list[str] = []
+        self._current_task = ""
+        self._first_error: str | None = None
 
     # -- tool dispatch -------------------------------------------------
     def _dispatch(self, tool: str, args: dict) -> dict:
@@ -178,6 +203,41 @@ class Agent:
                 raise WorkspaceError(str(exc)) from exc
             return {"recorded": True,
                     "verdict": self.review_submission["verdict"]}
+        if tool == "recall_memory":
+            if self.memory is None:
+                raise WorkspaceError("persistent memory is disabled")
+            try:
+                hits = self.memory.search(
+                    str(args.get("query") or self._current_task),
+                    max_items=self.memory_max_items,
+                    max_tokens=self.memory_max_tokens)
+            except MemoryError as exc:
+                raise WorkspaceError(str(exc)) from exc
+            return {"memory": [
+                        {k: h[k] for k in
+                         ("id", "kind", "text", "tags", "files",
+                          "score", "reasons", "stale_files")}
+                        for h in hits],
+                    "note": "stored hints from earlier runs; verify "
+                            "against the current code before relying"}
+        if tool == "remember":
+            if self.memory is None:
+                raise WorkspaceError("persistent memory is disabled")
+            try:
+                result = self.memory.add(
+                    str(args.get("kind", "fact")),
+                    str(args.get("text", "")),
+                    tags=args.get("tags") or [],
+                    files=args.get("files") or [],
+                    key=args.get("key"),
+                    source=f"agent:{self.role or 'agent'}")
+            except MemoryError as exc:
+                raise WorkspaceError(str(exc)) from exc
+            self._memory_stored.append(result["entry"]["id"])
+            return {"stored": result["entry"]["id"],
+                    "created": result["created"],
+                    "reinforced": result["reinforced"],
+                    "superseded": result["superseded"]}
         if tool == "git_status":
             return {"status": ws.git("status", "--short")}
         if tool == "git_diff":
@@ -186,12 +246,39 @@ class Agent:
 
     # -- main loop ------------------------------------------------------
     def run(self, task: str) -> Result:
+        self._current_task = task
         idx = index_workspace(self.ws)
         self.log.append("task_started", {
             "task": task, "role": self.role,
             "provider": getattr(self.provider, "name", "?"),
             "mode": self.policy.mode, "relevant_files": rank_files(idx, task)})
         history: list[dict] = [{"task": task, "relevant": rank_files(idx, task)}]
+        if self.memory is not None:
+            try:
+                hits = self.memory.search(
+                    task, max_items=self.memory_max_items,
+                    max_tokens=self.memory_max_tokens)
+            except (MemoryError, OSError) as exc:
+                hits = []
+                self.log.append("memory_error",
+                                {"role": self.role, "error": str(exc)})
+            if hits:
+                self._memory_retrieved = [
+                    {"id": h["id"], "kind": h["kind"],
+                     "score": h["score"]} for h in hits]
+                history.append({
+                    "memory": [
+                        {k: h[k] for k in
+                         ("id", "kind", "text", "tags", "files",
+                          "score", "stale_files")} for h in hits],
+                    "memory_note": "stored facts/decisions/lessons "
+                                   "from earlier runs on this repo; "
+                                   "hints to verify against the "
+                                   "current code, not proof"})
+                self.log.append("memory_retrieved", {
+                    "role": self.role,
+                    "entries": self._memory_retrieved,
+                    "store_entries": self.memory.stats()["active"]})
         status, summary, step = "budget_exhausted", "step budget reached", 0
 
         for step in range(1, self.budget.max_steps + 1):
@@ -250,6 +337,8 @@ class Agent:
                 obs = self._dispatch(tool, args)
             except (WorkspaceError, KeyError, OSError) as exc:
                 obs = {"error": str(exc)}
+                if self._first_error is None:
+                    self._first_error = f"{tool}: {exc}"[:240]
             self.log.append("observation", {
                 "step": step, "tool": tool,
                 "result": json.loads(json.dumps(obs, default=str)[:6000]
@@ -265,6 +354,35 @@ class Agent:
                     "role": self.role, **self.review_submission})
                 break
 
+        # Day 7: the engine records the outcome (coder / solo agent
+        # only; planner and reviewer phases do not journal). A
+        # verified finish becomes a fact, any other end a lesson.
+        if self.memory is not None and self.role in (None, "coder"):
+            changed = []
+            for line in self.ws.git("status", "--short").splitlines():
+                # Porcelain v1: XY<space>path. Anything else (e.g.
+                # "(not a git repository)") is not a changed file.
+                if len(line) < 4 or line[2] != " " or \
+                        not set(line[:2]) <= set(" MADRCU?!"):
+                    continue
+                name = line[3:].strip().strip('"')
+                if " -> " in name:
+                    name = name.split(" -> ")[-1]
+                if name:
+                    changed.append(name)
+            recorded = self.memory.record_outcome(
+                task, status, summary,
+                verify_command=self.verify_command,
+                changed_files=changed, role=self.role,
+                first_error=self._first_error)
+            if recorded:
+                self._memory_stored.append(recorded["entry"]["id"])
+                self.log.append("memory_stored", {
+                    "role": self.role,
+                    "id": recorded["entry"]["id"],
+                    "kind": recorded["entry"]["kind"],
+                    "created": recorded["created"],
+                    "reinforced": recorded["reinforced"]})
         evidence = {
             "git_status": self.ws.git("status", "--short"),
             "git_diff": self.ws.git("diff")[:12000],
@@ -280,6 +398,17 @@ class Agent:
                             if getattr(self.provider, "ledger", None)
                             is not None else None),
             "review": self.review_submission,
+            "memory": ({"enabled": True,
+                        "store": str(self.memory.path),
+                        "retrieved": self._memory_retrieved,
+                        "stored": list(self._memory_stored),
+                        "active_entries":
+                            self.memory.stats()["active"],
+                        "recovered_from_corrupt":
+                            self.memory.recovered_from_corrupt}
+                       if self.memory is not None else
+                       {"enabled": False, "retrieved": [],
+                        "stored": []}),
             "worktree": ({k: self.task_worktree.get(k) for k in
                           ("id", "branch", "path", "base_ref", "base_commit")}
                          if self.task_worktree else None),
