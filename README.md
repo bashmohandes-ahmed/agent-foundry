@@ -37,6 +37,8 @@ foundry worktree create "Fix auth" --path . --base main  # isolated task branch
 foundry worktree summary fix-auth --path .        # PR-ready summary
 foundry team demo      # planner/coder/reviewer: reviewer blocks a bad patch
 foundry team roles     # role tools, budgets, policies
+foundry routing demo   # cheap reads, strong writes, priced ledger
+foundry routing rules  # the routing rules, with reasons
 ```
 
 ## Run a real task
@@ -157,19 +159,41 @@ change, empty diff, unverified result) override a model approve.
 passes the tests is blocked, revised, then approved. See
 [docs/MULTI_AGENT.md](docs/MULTI_AGENT.md).
 
+## Model routing + cost ledger
+
+Search/read steps run on a **cheap model**; consequences run on
+the **strong model** — enforced by the engine, not requested in a
+prompt. If the cheap model proposes a write, an exec, `finish`, a
+plan or a review, the proposal is **discarded unexecuted** and the
+strong model is re-asked; its action is authoritative. The
+reviewer is always strong, as are recovery after a failure,
+reviewer-revision rounds, and large contexts. A strong-model
+failure ends the run — a write or review is never silently
+downgraded to save money. Every call (accepted, discarded,
+failed) lands in a **per-role cost ledger** in integer micro-USD
+with its routing reason, in the evidence bundle and the
+hash-chained log; prices are operator-supplied, unpriced models
+report unknown cost (never $0), hard caps stop the run as
+`cost_budget_exhausted`, and estimated net savings vs all-strong
+are labelled an estimate. `foundry routing demo` proves it
+offline; `foundry run --cheap-model … --max-cost-usd …` composes
+with `--team`. See [docs/MODEL_ROUTING.md](docs/MODEL_ROUTING.md).
+
 ## Status
 
-Day 5 of a 15-day build (see [ROADMAP.md](ROADMAP.md)): core loop, policy,
+Day 6 of a 15-day build (see [ROADMAP.md](ROADMAP.md)): core loop, policy,
 event log, indexer, context packer, providers, CLI, the Software Engineer
 Lab, the 7 review gates + full-system builder, the patch engine v2
 (atomic multi-file patches, fuzzy anchors, byte-exact undo), test
 intelligence (discovery, affected-test selection, flaky detection), and
 git worktree isolation (one task, one worktree, one branch; diff review
-and PR-ready summaries), and multi-agent roles (planner/coder/
+and PR-ready summaries), multi-agent roles (planner/coder/
 reviewer with separate budgets and policies; the reviewer can block
-a patch) are working — 130 tests green. Model routing, a web UI,
-and the benchmark harness land in the following days — each day
-ships tested, working code.
+a patch), and model routing with a per-role cost ledger (cheap
+research, strong write/review, hard cost caps) are working —
+162 tests green. Persistent memory, a web UI, and the benchmark
+harness land in the following days — each day ships tested,
+working code.
 
 ## Author
 

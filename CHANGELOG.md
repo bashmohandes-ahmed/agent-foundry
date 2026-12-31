@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.7.0 — Day 6: model routing + cost ledger
+- Cheap model for search/read, strong model for consequences,
+  enforced by the engine: a cheap proposal to write, execute,
+  finish, submit a plan/review, or use an unknown tool is
+  discarded unexecuted and the strong model is re-asked — its
+  action is authoritative. Reviewer always strong; recovery after
+  an error/denial, reviewer-revision rounds, and large context
+  (>60k chars) go strong. Cheap provider failure escalates;
+  strong failure ends the run `provider_error` — no silent
+  downgrade of a write or a review, ever.
+- Cost ledger per role/model/tier in integer micro-USD:
+  every call (accepted, discarded, failed) recorded with its
+  routing reason in the evidence bundle, the team ledger, and
+  the hash-chained log (`model_call` events). Prices are
+  operator-supplied per 1M tokens; unpriced models report
+  unknown cost, never $0. Estimated net savings vs all-strong
+  (accepted cheap calls repriced, minus discarded-proposal
+  cost), labelled an estimate. Escalated steps pay both calls'
+  tokens and cost.
+- Hard cost caps (`--max-cost-usd`, per-role in the library):
+  checked before each call, crossing call completes with
+  `over_cap` flagged, next call refused as
+  `cost_budget_exhausted`. Cap + unpriced models refused at
+  startup unless `--allow-unpriced`.
+- CLI: `foundry routing rules|explain|demo` (offline proof:
+  3 cheap proposals discarded, ledger priced per role),
+  `foundry run --cheap-model/--strong-model` with per-tier
+  price flags, composing with `--team`/`--worktree`; `--model`
+  alone keeps single-model semantics with routing receipts.
+  Docs: `docs/MODEL_ROUTING.md`, ADR 0007. 32 new tests
+  (162 total).
+
 ## 0.6.0 — Day 5: multi-agent roles
 - Planner / coder / reviewer with engine-enforced separation:
   tool allowlists checked before the base policy, planner and
