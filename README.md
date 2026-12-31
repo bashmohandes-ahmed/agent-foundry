@@ -39,6 +39,8 @@ foundry team demo      # planner/coder/reviewer: reviewer blocks a bad patch
 foundry team roles     # role tools, budgets, policies
 foundry routing demo   # cheap reads, strong writes, priced ledger
 foundry routing rules  # the routing rules, with reasons
+foundry memory demo    # second run uses stored facts, fewer steps
+foundry memory search "auth tests" .   # relevant repo memory
 ```
 
 ## Run a real task
@@ -179,21 +181,43 @@ are labelled an estimate. `foundry routing demo` proves it
 offline; `foundry run --cheap-model … --max-cost-usd …` composes
 with `--team`. See [docs/MODEL_ROUTING.md](docs/MODEL_ROUTING.md).
 
+## Persistent memory
+
+Each repo keeps a durable memory at `.foundry/memory.json` (the main
+repo, when a task runs in a worktree): **facts** (measured repo
+truth), **decisions** (a choice and its reason), and **lessons**
+(failures and what they taught) — nothing else, shape-capped and
+secret-refusing. At run start the engine retrieves by deterministic
+relevance (text/tags/files, reasons returned), hard-capped at 8
+entries / ~1200 tokens, injected as **hints to verify**, never
+proof; entries pointing at deleted files are flagged stale and
+down-ranked. The engine records outcomes itself — verified finish
+→ fact, failed run → lesson, reviewer block → lessons — the coder
+may `remember` through the write gate, every role may
+`recall_memory` read-only, and the operator manages it with
+`foundry memory add|list|search|forget|stats` (`--no-memory`
+opts out). Re-storing reinforces instead of duplicating; a keyed
+entry supersedes its predecessor. `foundry memory demo` proves it
+offline: run 1 explores and remembers (6 steps), the bug returns,
+run 2 retrieves the fact and finishes verified in 3. See
+[docs/MEMORY.md](docs/MEMORY.md).
+
 ## Status
 
-Day 6 of a 15-day build (see [ROADMAP.md](ROADMAP.md)): core loop, policy,
+Day 7 of a 15-day build (see [ROADMAP.md](ROADMAP.md)): core loop, policy,
 event log, indexer, context packer, providers, CLI, the Software Engineer
 Lab, the 7 review gates + full-system builder, the patch engine v2
 (atomic multi-file patches, fuzzy anchors, byte-exact undo), test
-intelligence (discovery, affected-test selection, flaky detection), and
+intelligence (discovery, affected-test selection, flaky detection),
 git worktree isolation (one task, one worktree, one branch; diff review
 and PR-ready summaries), multi-agent roles (planner/coder/
 reviewer with separate budgets and policies; the reviewer can block
-a patch), and model routing with a per-role cost ledger (cheap
-research, strong write/review, hard cost caps) are working —
-162 tests green. Persistent memory, a web UI, and the benchmark
-harness land in the following days — each day ships tested,
-working code.
+a patch), model routing with a per-role cost ledger (cheap
+research, strong write/review, hard cost caps), and persistent
+memory (repo facts/decisions/lessons retrieved by relevance,
+capped) are working — 192 tests green. Browser/tool plugins, a
+web UI, and the benchmark harness land in the following days —
+each day ships tested, working code.
 
 ## Author
 

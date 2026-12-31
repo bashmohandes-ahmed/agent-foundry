@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.8.0 — Day 7: persistent memory
+- Repo-local memory at `.foundry/memory.json` (main repo when a
+  task runs in a worktree, so it survives worktree removal):
+  exactly three kinds — fact, decision, lesson — shape-capped
+  (1000 chars, 12 tags, 20 files, 500 entries with deterministic
+  pruning), atomic writes, corrupt store quarantined to
+  `memory.json.corrupt-<ts>` and reported, never overwritten.
+- Retrieval by deterministic relevance (text/tags/files, lessons
+  boosted for failure tasks, reasons per hit), hard-capped at
+  8 entries / ~1200 tokens injected as hints to verify — never
+  proof; the verification gate is unchanged. Entries pointing at
+  deleted files are flagged stale and down-ranked. Irrelevant
+  entries are never injected.
+- The engine records outcomes: verified finish → fact, failed
+  run → lesson (with first error), reviewer block → lessons.
+  Coder-only `remember` through the write gate; `recall_memory`
+  read-only for all roles and cheap-tier research for routing.
+  Re-storing reinforces instead of duplicating; keyed entries
+  supersede predecessors (history inspectable, retrieval active
+  only). Secret-like content/paths refused, value never echoed.
+  Memory errors never fail a run; `--no-memory` opts out.
+- CLI: `foundry memory list|add|search|forget|stats|demo`
+  (offline proof: run 1 explores + remembers in 6 steps, bug
+  reintroduced, run 2 retrieves and finishes verified in 3),
+  `foundry run --no-memory/--memory-items/--memory-tokens`
+  composing with `--team`/`--worktree`/routing. Docs:
+  `docs/MEMORY.md`, ADR 0008. 30 new tests (192 total).
+
 ## 0.7.0 — Day 6: model routing + cost ledger
 - Cheap model for search/read, strong model for consequences,
   enforced by the engine: a cheap proposal to write, execute,
