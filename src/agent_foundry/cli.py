@@ -2,10 +2,11 @@
 # Proprietary software - see LICENSE. No use, copying, modification,
 # or distribution without prior written permission.
 
-"""foundry CLI: demo / index / run [--team] / replay / lab / gates /
-build / undo / tests (discover / affected / run / flaky) /
-worktree (create / list / diff / summary / commit / remove / prune) /
-team (roles / demo: planner-coder-reviewer with separate budgets)."""
+"""foundry CLI: demo / index / run [--team] [--cheap-model] / replay /
+lab / gates / build / undo / tests (discover / affected / run /
+flaky) / worktree (create / list / diff / summary / commit / remove /
+prune) / team (roles / demo) / routing (rules / explain / demo:
+cheap research, strong write/review, per-role cost ledger)."""
 from __future__ import annotations
 
 import argparse
@@ -22,6 +23,10 @@ from .indexer import index_workspace, rank_files
 from .lab import Experiment, Lab, builtin_experiments
 from .policy import Policy
 from .roles import DEFAULT_ROLES, Team, role_system_prompt
+from .routing import (CHEAP, STRONG, ROUTING_RULES, CostLedger,
+                      ModelPrice, ModelSpec, RoutedProvider,
+                      RoutingError, classify_proposal, decide_route,
+                      format_usd, parse_usd_to_micro)
 from .providers import MockProvider, OpenAICompatible
 from .test_intel import (discover_stacks, flaky_from_history,
                          git_changed_files, load_history,
@@ -139,6 +144,126 @@ def _team(args) -> int:
         print(f"{'':9s} {spec.purpose}")
         print(f"{'':9s} tools: {', '.join(spec.tools)}")
     return 0
+
+
+def _routing_demo() -> int:
+    """Offline proof: cheap model reads, its patch/run/finish
+    proposals are discarded unexecuted and re-asked to the strong
+    model; the ledger prices every call per tier with example
+    prices (illustrative only, not any real model's pricing)."""
+    root = Path(tempfile.mkdtemp(prefix="foundry-routing-"))
+    (root / "calc.py").write_text(
+        "def add(a, b):\n    return a - b  # bug: subtracts\n")
+    (root / "test_calc.py").write_text(
+        "import unittest\nfrom calc import add\n\n\n"
+        "class T(unittest.TestCase):\n"
+        "    def test_add(self):\n"
+        "        self.assertEqual(add(2, 3), 5)\n")
+    patch = {"tool": "patch_file", "args": {
+        "path": "calc.py", "old": "return a - b  # bug: subtracts",
+        "new": "return a + b"}}
+    cheap = MockProvider([
+        {"tool": "read_file", "args": {"path": "calc.py"}},
+        patch,  # discarded: cheap may not write
+        {"tool": "run_command",
+         "args": {"command": "python3 -m unittest -q"}},
+        {"tool": "finish", "args": {"summary": "done (cheap claim)"}},
+    ], model="mock-cheap", input_tokens=1000, output_tokens=100)
+    strong = MockProvider([
+        patch,
+        {"tool": "run_command",
+         "args": {"command": "python3 -m unittest -q"}},
+        {"tool": "finish", "args": {"summary": "add() adds; verified"}},
+    ], model="mock-strong", input_tokens=1000, output_tokens=200)
+    ledger = CostLedger()
+    provider = RoutedProvider(
+        cheap, strong,
+        ModelSpec("mock-cheap", CHEAP,
+                  ModelPrice.from_usd_per_million("0.15", "0.60")),
+        ModelSpec("mock-strong", STRONG,
+                  ModelPrice.from_usd_per_million("2.50", "10.00")),
+        ledger=ledger, role="coder")
+    agent = Agent(root, provider, policy=Policy(mode="auto"),
+                  verify_command="python3 -m unittest -q", role="coder")
+    result = agent.run("Fix add() in calc.py so the tests pass")
+    summary = ledger.summary()
+    print(f"workspace : {root}")
+    print(f"status    : {result.status} in {result.steps} steps, "
+          f"{result.tokens} tokens (both tiers charged)")
+    for e in summary["entries"]:
+        print(f"  #{e['seq']} {e['role']:7s} {e['tier']:6s} "
+              f"{e['model']:12s} {e['reason']:28s} "
+              f"{e['cost_usd']}"
+              + ("  DISCARDED" if e["discarded"] else ""))
+    for role, spent in summary["by_role"].items():
+        print(f"{role:9s} : {spent['calls']} calls "
+              f"({spent['discarded_calls']} discarded), "
+              f"{spent['known_cost_usd']}")
+    print(f"total     : {summary['known_cost_usd']}  "
+          f"estimated net savings vs all-strong: "
+          f"{summary['estimated_net_savings_usd']}")
+    print(f"verified  : {result.evidence['verified']}")
+    print(f"chain     : {result.evidence['chain']}")
+    ok = (result.status == "done" and result.evidence["verified"]
+          and summary["discarded_calls"] == 3)
+    return 0 if ok else 1
+
+
+def _routing(args) -> int:
+    if args.routing_cmd == "demo":
+        return _routing_demo()
+    if args.routing_cmd == "explain":
+        decision = decide_route(args.role, args.task, [])
+        print(f"role={args.role or 'agent'} next call: "
+              f"{decision.tier} ({decision.reason})")
+        if args.tool:
+            kind = classify_proposal(args.tool)
+            print(f"if the cheap model proposes {args.tool!r}: {kind}"
+                  + (" — accepted as-is" if kind == "research" else
+                     " — discarded, strong model re-asked"))
+        return 0
+    for reason, text in ROUTING_RULES:
+        print(f"{reason:26s} {text}")
+    return 0
+
+
+def _price(in_usd, out_usd, label):
+    if (in_usd is None) != (out_usd is None):
+        raise RoutingError(
+            f"--{label}-input-price and --{label}-output-price "
+            "must be given together (USD per 1M tokens)")
+    if in_usd is None:
+        return None
+    return ModelPrice.from_usd_per_million(in_usd, out_usd)
+
+
+def _routed_factory(args):
+    """One shared ledger; a routed provider per role. Without
+    --cheap-model both tiers are --model (routing still recorded,
+    savings zero). Prices are operator-supplied or unpriced."""
+    cheap_model = args.cheap_model or args.model
+    strong_model = args.strong_model or args.model
+    ledger = CostLedger(
+        total_cap_micro=(parse_usd_to_micro(args.max_cost_usd)
+                         if args.max_cost_usd else None),
+        allow_unpriced=args.allow_unpriced)
+    cheap_spec = ModelSpec(
+        cheap_model, CHEAP,
+        _price(args.cheap_input_price, args.cheap_output_price,
+               "cheap"))
+    strong_spec = ModelSpec(
+        strong_model, STRONG,
+        _price(args.strong_input_price, args.strong_output_price,
+               "strong"))
+
+    def make(role, system=None):
+        return RoutedProvider(
+            OpenAICompatible(model=cheap_model,
+                             base_url=args.base_url, system=system),
+            OpenAICompatible(model=strong_model,
+                             base_url=args.base_url, system=system),
+            cheap_spec, strong_spec, ledger=ledger, role=role)
+    return make, ledger
 
 
 def _lab(args) -> int:
@@ -371,6 +496,27 @@ def main(argv: list[str] | None = None) -> int:
                             "can block the patch (Day 5)")
     p_run.add_argument("--max-revisions", type=int, default=2,
                        help="reviewer-block revision rounds for --team")
+    p_run.add_argument("--cheap-model", default=None,
+                       help="cheap model for search/read steps "
+                            "(default: --model for both tiers)")
+    p_run.add_argument("--strong-model", default=None,
+                       help="strong model for patch/review "
+                            "(default: --model)")
+    for tier in ("cheap", "strong"):
+        p_run.add_argument(f"--{tier}-input-price", default=None,
+                           help=f"{tier} input price, USD per 1M "
+                                "tokens (with the output price)")
+        p_run.add_argument(f"--{tier}-output-price", default=None,
+                           help=f"{tier} output price, USD per 1M "
+                                "tokens")
+    p_run.add_argument("--max-cost-usd", default=None,
+                       help="hard total cost cap in USD; needs "
+                            "prices for both models unless "
+                            "--allow-unpriced")
+    p_run.add_argument("--allow-unpriced", action="store_true",
+                       help="allow a cost cap while some calls are "
+                            "unpriced (cap then covers known spend "
+                            "only)")
     p_lab = sub.add_parser("lab", help="software engineer lab: planner/coder/"
                                        "reviewer/tester pipeline + scoring")
     lab_sub = p_lab.add_subparsers(dest="lab_cmd", required=True)
@@ -468,10 +614,28 @@ def main(argv: list[str] | None = None) -> int:
     team_sub.add_parser("roles", help="list roles, tools, budgets, policies")
     team_sub.add_parser("demo", help="offline proof: reviewer blocks a "
                                      "hardcoded patch, coder revises")
+    p_routing = sub.add_parser(
+        "routing", help="model routing: cheap research, strong "
+                        "write/review, per-role cost ledger")
+    routing_sub = p_routing.add_subparsers(dest="routing_cmd",
+                                           required=True)
+    routing_sub.add_parser("rules", help="list the routing rules")
+    routing_sub.add_parser(
+        "demo", help="offline proof: cheap proposals to write are "
+                     "discarded, strong model decides, ledger priced")
+    p_explain = routing_sub.add_parser(
+        "explain", help="which tier makes the next call, and why")
+    p_explain.add_argument("--role", default=None,
+                           choices=["planner", "coder", "reviewer"])
+    p_explain.add_argument("--task", default="")
+    p_explain.add_argument("--tool", default=None,
+                           help="also classify a cheap proposal")
     p_replay = sub.add_parser("replay", help="print a session log")
     p_replay.add_argument("path", help="workspace path (reads .foundry/session.jsonl)")
     args = parser.parse_args(argv)
 
+    if args.cmd == "routing":
+        return _routing(args)
     if args.cmd == "team":
         return _team(args)
     if args.cmd == "worktree":
@@ -527,11 +691,15 @@ def main(argv: list[str] | None = None) -> int:
             print(f"isolated worktree: {wt.path} on {wt.branch} "
                   f"(base {wt.base_ref} {wt.base_commit[:12]}); "
                   "kept for review", file=sys.stderr)
+        try:
+            make_routed, ledger = _routed_factory(args)
+        except RoutingError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         if args.team:
             providers = {
-                name: OpenAICompatible(
-                    model=args.model, base_url=args.base_url,
-                    system=role_system_prompt(spec))
+                name: make_routed(name,
+                                  system=role_system_prompt(spec))
                 for name, spec in DEFAULT_ROLES.items()}
             team = Team(
                 run_path, providers,
@@ -540,16 +708,16 @@ def main(argv: list[str] | None = None) -> int:
                                          max_tokens=args.max_tokens)},
                 verify_command=args.verify,
                 max_revisions=args.max_revisions,
-                task_worktree=task_worktree)
+                task_worktree=task_worktree, cost_ledger=ledger)
             result = team.run(args.task)
             print(json.dumps(result.to_dict(), indent=2, default=str))
             return 0 if result.status == "done" else 1
-        agent = Agent(run_path,
-                      OpenAICompatible(model=args.model, base_url=args.base_url),
+        agent = Agent(run_path, make_routed("agent"),
                       policy=Policy(mode=args.mode, approver=approver),
                       budget=Budget(max_steps=args.max_steps,
                                     max_tokens=args.max_tokens),
-                      verify_command=args.verify)
+                      verify_command=args.verify,
+                      task_worktree=task_worktree)
         result = agent.run(args.task)
         print(json.dumps({"status": result.status, "summary": result.summary,
                           "steps": result.steps, "tokens": result.tokens,

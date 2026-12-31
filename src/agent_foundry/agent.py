@@ -22,6 +22,7 @@ from .events import EventLog
 from .executor import run_command
 from .indexer import index_workspace, rank_files
 from .policy import Decision, Policy
+from .routing import CostBudgetExceeded, RoutingError
 from .test_intel import (discover_stacks, run_test_plan,
                          select_affected)
 from .workspace import Workspace, WorkspaceError
@@ -195,7 +196,22 @@ class Agent:
 
         for step in range(1, self.budget.max_steps + 1):
             packed = pack(task, rank_files(idx, task), history)
-            reply = self.provider.next(task, packed["history"])
+            try:
+                reply = self.provider.next(task, packed["history"])
+            except RoutingError as exc:
+                # Cost cap / strong-model failure: stop cleanly with
+                # the reason in the chain, never crash or downgrade.
+                status = ("cost_budget_exhausted"
+                          if isinstance(exc, CostBudgetExceeded)
+                          else "provider_error")
+                summary = str(exc)
+                self.log.append(status, {"role": self.role,
+                                         "error": summary})
+                break
+            drain = getattr(self.provider, "drain_events", None)
+            if callable(drain):
+                for entry in drain():
+                    self.log.append("model_call", entry)
             if not self.budget.charge(reply.input_tokens + reply.output_tokens):
                 status, summary = "budget_exhausted", "token budget reached"
                 self.log.append("budget_exhausted", {"tokens": self.budget.spent_tokens})
@@ -205,7 +221,10 @@ class Agent:
             self.log.append("action_proposed", {
                 "step": step, "tool": tool, "role": self.role,
                 "thought": str(action.get("thought", ""))[:500],
-                "tokens": reply.input_tokens + reply.output_tokens})
+                "tokens": reply.input_tokens + reply.output_tokens,
+                "model": reply.model, "tier": reply.tier,
+                "route_reason": reply.route_reason,
+                "cost_micro_usd": reply.cost_micro_usd})
 
             if tool == "finish":
                 if self._dirty_since_verify or not self._verified:
@@ -257,6 +276,9 @@ class Agent:
             "test_intelligence": self._test_reports[-1]
             if self._test_reports else None,
             "role": self.role,
+            "cost_ledger": (self.provider.ledger.summary()
+                            if getattr(self.provider, "ledger", None)
+                            is not None else None),
             "review": self.review_submission,
             "worktree": ({k: self.task_worktree.get(k) for k in
                           ("id", "branch", "path", "base_ref", "base_commit")}

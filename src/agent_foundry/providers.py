@@ -23,6 +23,11 @@ class Reply:
     input_tokens: int = 0
     output_tokens: int = 0
     raw: str = ""
+    # Day 6 routing annotations (None when unrouted/unpriced).
+    model: str | None = None
+    tier: str | None = None
+    route_reason: str | None = None
+    cost_micro_usd: int | None = None
 
 
 SYSTEM = """You are Agent Foundry, a coding agent. Reply with ONE JSON object:
@@ -49,14 +54,26 @@ class MockProvider:
 
     name = "mock"
 
-    def __init__(self, script: list[dict]):
+    def __init__(self, script: list[dict], model: str = "mock",
+                 input_tokens: int | None = None,
+                 output_tokens: int = 32):
         self.script = list(script)
+        self.model = model
+        self.fixed_input_tokens = input_tokens
+        self.fixed_output_tokens = output_tokens
 
     def next(self, task: str, history: list[dict]) -> Reply:
         if not self.script:
-            return Reply({"tool": "finish", "args": {"summary": "script exhausted"}})
+            return Reply({"tool": "finish",
+                          "args": {"summary": "script exhausted"}},
+                         model=self.model)
         action = self.script.pop(0)
-        return Reply(action, input_tokens=len(task) // 4, output_tokens=32)
+        return Reply(
+            action,
+            input_tokens=(self.fixed_input_tokens
+                          if self.fixed_input_tokens is not None
+                          else len(task) // 4),
+            output_tokens=self.fixed_output_tokens, model=self.model)
 
 
 @dataclass
@@ -86,7 +103,8 @@ class OpenAICompatible:
         usage = data.get("usage", {})
         return Reply(parse_action(text),
                      input_tokens=usage.get("prompt_tokens", 0),
-                     output_tokens=usage.get("completion_tokens", 0), raw=text)
+                     output_tokens=usage.get("completion_tokens", 0),
+                     raw=text, model=self.model)
 
 
 def parse_action(text: str) -> dict:

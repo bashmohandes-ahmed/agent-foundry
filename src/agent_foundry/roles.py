@@ -420,7 +420,8 @@ class Team:
                  verify_command: str | None = None,
                  max_revisions: int = 2,
                  session_dir: Path | None = None,
-                 task_worktree: dict | None = None):
+                 task_worktree: dict | None = None,
+                 cost_ledger=None):
         if max_revisions < 0:
             raise RoleError("max_revisions must be >= 0")
         missing = [r for r in DEFAULT_ROLES if r not in providers]
@@ -440,6 +441,18 @@ class Team:
                 max_steps=spec.default_steps,
                 max_tokens=spec.default_tokens)
         self._spent_steps = {name: 0 for name in DEFAULT_ROLES}
+        # Day 6: one shared cost ledger across roles. Explicit, or
+        # discovered from routed providers (they must agree on one).
+        if cost_ledger is None:
+            found = {id(getattr(pr, "ledger", None)): pr.ledger
+                     for pr in providers.values()
+                     if getattr(pr, "ledger", None) is not None}
+            if len(found) > 1:
+                raise RoleError(
+                    "routed providers carry different cost ledgers; "
+                    "pass one shared cost_ledger")
+            cost_ledger = next(iter(found.values()), None)
+        self.cost_ledger = cost_ledger
 
     # -- plumbing ------------------------------------------------------
     def _provider(self, role: str):
@@ -476,13 +489,26 @@ class Team:
         return agent, result
 
     def _ledger(self) -> dict:
-        return {name: {"steps": self._spent_steps[name],
-                       "max_steps": self.budgets[name].max_steps,
-                       "tokens": self.budgets[name].spent_tokens,
-                       "max_tokens": self.budgets[name].max_tokens,
-                       "policy_mode":
-                           self._policy(DEFAULT_ROLES[name]).mode}
-                for name in DEFAULT_ROLES}
+        by_role = (self.cost_ledger.summary()["by_role"]
+                   if self.cost_ledger is not None else {})
+        out = {}
+        for name in DEFAULT_ROLES:
+            cost = by_role.get(name, {})
+            out[name] = {
+                "steps": self._spent_steps[name],
+                "max_steps": self.budgets[name].max_steps,
+                "tokens": self.budgets[name].spent_tokens,
+                "max_tokens": self.budgets[name].max_tokens,
+                "policy_mode":
+                    self._policy(DEFAULT_ROLES[name]).mode,
+                "model_calls": cost.get("calls", 0),
+                "discarded_calls": cost.get("discarded_calls", 0),
+                "unpriced_calls": cost.get("unpriced_calls", 0),
+                "known_cost_micro_usd":
+                    cost.get("known_cost_micro_usd", 0),
+                "known_cost_usd": cost.get("known_cost_usd",
+                                           "$0.000000")}
+        return out
 
     def _log(self, kind: str, payload: dict) -> None:
         EventLog(Path(self.session_dir) / "session.jsonl").append(
@@ -624,6 +650,8 @@ class Team:
             "verified": bool((coder_evidence or {}).get("verified")),
             "verify_command": self.verify_command,
             "coder_summary": coder_summary,
+            "cost_ledger": (self.cost_ledger.summary()
+                            if self.cost_ledger is not None else None),
             "session": log.summary(),
             "chain": log.verify()[1],
             "worktree": ({k: self.task_worktree.get(k) for k in
