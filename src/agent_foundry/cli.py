@@ -8,7 +8,9 @@ flaky) / worktree (create / list / diff / summary / commit / remove /
 prune) / team (roles / demo) / routing (rules / explain / demo:
 cheap research, strong write/review, per-role cost ledger) /
 memory (list / add / search / forget / stats / demo: repo facts,
-decisions, failure lessons retrieved by relevance, capped)."""
+decisions, failure lessons retrieved by relevance, capped) /
+plugins (list / search / fetch / demo: web search + docs fetch
+behind the policy network gate)."""
 from __future__ import annotations
 
 import argparse
@@ -24,7 +26,9 @@ from .events import EventLog
 from .indexer import index_workspace, rank_files
 from .lab import Experiment, Lab, builtin_experiments
 from .memory import KINDS, MemoryError, MemoryStore
-from .policy import Policy
+from .plugins import (PluginError, default_registry,
+                      fixture_registry)
+from .policy import Decision, Policy
 from .roles import DEFAULT_ROLES, Team, role_system_prompt
 from .routing import (CHEAP, STRONG, ROUTING_RULES, CostLedger,
                       ModelPrice, ModelSpec, RoutedProvider,
@@ -405,6 +409,85 @@ def _memory(args) -> int:
         return 1
 
 
+def _plugins_demo() -> int:
+    """Offline proof: search -> fetch through the network gate
+    against a fixture transport (no live network), with policy
+    verdicts + plugin calls in the hash-chained log."""
+    root = Path(tempfile.mkdtemp(prefix="foundry-plugins-"))
+    (root / "app.py").write_text("x = 1\n")
+    script = [
+        {"thought": "look up the retry policy",
+         "tool": "web_search",
+         "args": {"query": "retry policy docs", "limit": 5}},
+        {"thought": "read the top result",
+         "tool": "fetch_url",
+         "args": {"url": "https://docs.example.com/retry"}},
+        {"thought": "docs read", "tool": "finish",
+         "args": {"summary": "retry doubles delay, stops after 3"}},
+    ]
+    agent = Agent(root, MockProvider(script),
+                  policy=Policy(mode="auto", network="allow"),
+                  memory=False, plugins=fixture_registry())
+    result = agent.run("check the retry policy in the docs")
+    calls = result.evidence["plugins"]["calls"]
+    events = [ev.kind for ev in agent.log.read()]
+    ok, chain = agent.log.verify()
+    print("plugins demo (offline fixture transport, no live "
+          "network)")
+    print(f"status   : {result.status} in {result.steps} steps")
+    for call in calls:
+        print(f"plugin   : {call['plugin']}.{call['tool']} "
+              f"-> {call['target']} ok={call['ok']}")
+    print(f"events   : policy_verdict x"
+          f"{events.count('policy_verdict')}, plugin_call x"
+          f"{events.count('plugin_call')}")
+    print(f"chain    : {chain}")
+    return 0 if result.status == "done" and ok \
+        and len(calls) == 2 and all(c["ok"] for c in calls) else 1
+
+
+def _plugins(args) -> int:
+    if args.plugins_cmd == "demo":
+        return _plugins_demo()
+    registry = default_registry()
+    if args.plugins_cmd == "list":
+        print(json.dumps(registry.describe(), indent=2))
+        return 0
+    # Operator-invoked search/fetch still passes the network gate:
+    # --yes is the approval, otherwise prompt (TTY only).
+    def approver(what, risk, mode):
+        if args.yes:
+            return True
+        if not sys.stdin.isatty():
+            return False
+        return input(f"[approve {risk.value}] {what} ? [y/N] "
+                     ).lower() == "y"
+    policy = Policy(mode="approve", approver=approver,
+                    network=args.network)
+    if args.plugins_cmd == "search":
+        tool, tool_args = "web_search", {"query": args.query,
+                                         "limit": args.limit}
+    else:
+        tool, tool_args = "fetch_url", {"url": args.url,
+                                        "max_chars": args.max_chars}
+    verdict = policy.classify(tool, tool_args)
+    if verdict.decision is not Decision.ALLOW:
+        print(f"denied ({verdict.risk.value}): {verdict.reason}",
+              file=sys.stderr)
+        return 2
+    try:
+        result = registry.call(tool, tool_args)
+    except PluginError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if args.json or tool == "web_search":
+        print(json.dumps(result, indent=2))
+    else:
+        print(result["title"] or result["url"])
+        print(result["text"])
+    return 0
+
+
 def _lab(args) -> int:
     if args.lab_cmd == "list":
         for e in builtin_experiments():
@@ -659,6 +742,15 @@ def main(argv: list[str] | None = None) -> int:
                        help="max memory entries injected per run")
     p_run.add_argument("--memory-tokens", type=int, default=1200,
                        help="max estimated memory tokens injected")
+    p_run.add_argument("--network", choices=["off", "ask", "allow"],
+                       default="ask",
+                       help="browser plugin network gate: off = "
+                            "nothing leaves the machine, ask = "
+                            "approve each call (default), allow = "
+                            "pre-approved research traffic")
+    p_run.add_argument("--no-plugins", action="store_true",
+                       help="remove plugin tools (web_search / "
+                            "fetch_url) entirely")
     p_run.add_argument("--allow-unpriced", action="store_true",
                        help="allow a cost cap while some calls are "
                             "unpriced (cap then covers known spend "
@@ -816,10 +908,36 @@ def main(argv: list[str] | None = None) -> int:
             p_m.add_argument("--json", action="store_true")
         if name == "forget":
             p_m.add_argument("id")
+    p_plugins = sub.add_parser(
+        "plugins", help="browser/tool plugins: web search + docs "
+                        "fetch behind the network gate")
+    plugins_sub = p_plugins.add_subparsers(dest="plugins_cmd",
+                                           required=True)
+    plugins_sub.add_parser("list", help="list plugins and tools")
+    plugins_sub.add_parser(
+        "demo", help="offline proof: search + fetch through the "
+                     "gate, verdicts in the log")
+    for name, help_text in (("search", "web search (network-gated)"),
+                            ("fetch", "fetch a docs page as text "
+                                      "(network-gated)")):
+        p_pl = plugins_sub.add_parser(name, help=help_text)
+        p_pl.add_argument("query" if name == "search" else "url")
+        if name == "search":
+            p_pl.add_argument("--limit", type=int, default=5)
+        else:
+            p_pl.add_argument("--max-chars", type=int, default=8000)
+        p_pl.add_argument("--network",
+                          choices=["off", "ask", "allow"],
+                          default="ask")
+        p_pl.add_argument("--yes", action="store_true",
+                          help="approve this network call")
+        p_pl.add_argument("--json", action="store_true")
     p_replay = sub.add_parser("replay", help="print a session log")
     p_replay.add_argument("path", help="workspace path (reads .foundry/session.jsonl)")
     args = parser.parse_args(argv)
 
+    if args.cmd == "plugins":
+        return _plugins(args)
     if args.cmd == "memory":
         return _memory(args)
     if args.cmd == "routing":
@@ -891,7 +1009,9 @@ def main(argv: list[str] | None = None) -> int:
                 for name, spec in DEFAULT_ROLES.items()}
             team = Team(
                 run_path, providers,
-                operator_policy=Policy(mode=args.mode, approver=approver),
+                operator_policy=Policy(mode=args.mode,
+                                       approver=approver,
+                                       network=args.network),
                 budgets={"coder": Budget(max_steps=args.max_steps,
                                          max_tokens=args.max_tokens)},
                 verify_command=args.verify,
@@ -899,19 +1019,23 @@ def main(argv: list[str] | None = None) -> int:
                 task_worktree=task_worktree, cost_ledger=ledger,
                 memory=not args.no_memory,
                 memory_max_items=args.memory_items,
-                memory_max_tokens=args.memory_tokens)
+                memory_max_tokens=args.memory_tokens,
+                plugins=not args.no_plugins)
             result = team.run(args.task)
             print(json.dumps(result.to_dict(), indent=2, default=str))
             return 0 if result.status == "done" else 1
         agent = Agent(run_path, make_routed("agent"),
-                      policy=Policy(mode=args.mode, approver=approver),
+                      policy=Policy(mode=args.mode,
+                                    approver=approver,
+                                    network=args.network),
                       budget=Budget(max_steps=args.max_steps,
                                     max_tokens=args.max_tokens),
                       verify_command=args.verify,
                       task_worktree=task_worktree,
                       memory=not args.no_memory,
                       memory_max_items=args.memory_items,
-                      memory_max_tokens=args.memory_tokens)
+                      memory_max_tokens=args.memory_tokens,
+                      plugins=not args.no_plugins)
         result = agent.run(args.task)
         print(json.dumps({"status": result.status, "summary": result.summary,
                           "steps": result.steps, "tokens": result.tokens,

@@ -59,7 +59,12 @@ READ_TOOLS = (
     "list_files", "read_file", "search", "index", "git_status",
     "git_diff", "patch_history", "discover_tests", "affected_tests",
     "worktree_status", "recall_memory",
+    # Day 8: research tools, read-only but network-gated by policy
+    # (off/ask/allow) — every role may look docs up, none may
+    # bypass the gate.
+    "web_search", "fetch_url",
 )
+NETWORK_TOOLS = ("web_search", "fetch_url")
 WRITE_TOOLS = ("write_file", "patch_file", "apply_patch",
                "undo_patch", "redo_patch", "remember")
 EXEC_TOOLS = ("run_command", "run_tests")
@@ -425,7 +430,8 @@ class Team:
                  task_worktree: dict | None = None,
                  cost_ledger=None, memory=True,
                  memory_max_items: int = DEFAULT_MAX_ITEMS,
-                 memory_max_tokens: int = DEFAULT_MAX_TOKENS):
+                 memory_max_tokens: int = DEFAULT_MAX_TOKENS,
+                 plugins=True):
         if max_revisions < 0:
             raise RoleError("max_revisions must be >= 0")
         missing = [r for r in DEFAULT_ROLES if r not in providers]
@@ -469,6 +475,15 @@ class Team:
         self.memory_max_tokens = memory_max_tokens
         self._memory_retrieved: list[dict] = []
         self._memory_stored: list[str] = []
+        # Day 8: one shared plugin registry across phases.
+        from .plugins import PluginRegistry, default_registry
+        if isinstance(plugins, PluginRegistry):
+            self.plugins = plugins
+        elif plugins:
+            self.plugins = default_registry()
+        else:
+            self.plugins = None
+        self._plugin_calls: list[dict] = []
 
     # -- plumbing ------------------------------------------------------
     def _provider(self, role: str):
@@ -478,8 +493,16 @@ class Team:
 
     def _policy(self, spec: RoleSpec) -> RolePolicy:
         if spec.policy_mode == "observe":
-            base = Policy(mode="observe",
-                          allowlist=self.operator_policy.allowlist)
+            # Observe forces read-only locally, but the operator's
+            # network setting + approver carry over: a planner may
+            # read docs through the network gate, never around it.
+            base = Policy(
+                mode="observe",
+                allowlist=self.operator_policy.allowlist,
+                approver=self.operator_policy.approver,
+                network=getattr(self.operator_policy, "network",
+                                "ask"),
+                plugin_tools=set(self.operator_policy.plugin_tools))
         else:
             base = self.operator_policy
         return RolePolicy(spec, base)
@@ -501,10 +524,13 @@ class Team:
                       role=spec.name,
                       memory=self.memory if self.memory else False,
                       memory_max_items=self.memory_max_items,
-                      memory_max_tokens=self.memory_max_tokens)
+                      memory_max_tokens=self.memory_max_tokens,
+                      plugins=self.plugins if self.plugins
+                      else False)
         result = agent.run(task)
         self._memory_retrieved += agent._memory_retrieved
         self._memory_stored += agent._memory_stored
+        self._plugin_calls += agent._plugin_calls
         self._spent_steps[spec.name] += result.steps
         budget.spent_tokens = phase_budget.spent_tokens
         return agent, result
@@ -713,6 +739,13 @@ class Team:
         self._log("team_finished", {"status": status,
                                     "summary": summary,
                                     "rounds": rounds})
+        evidence["plugins"] = {
+            "enabled": self.plugins is not None,
+            "tools": (list(self.plugins.tools())
+                      if self.plugins else []),
+            "network": getattr(self.operator_policy, "network",
+                               None),
+            "calls": list(self._plugin_calls)}
         evidence["session"] = EventLog(
             Path(self.session_dir) / "session.jsonl").summary()
         evidence["chain"] = EventLog(

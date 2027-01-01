@@ -23,6 +23,7 @@ from .executor import run_command
 from .indexer import index_workspace, rank_files
 from .memory import (DEFAULT_MAX_ITEMS, DEFAULT_MAX_TOKENS,
                      MemoryError, MemoryStore, default_store)
+from .plugins import PluginError, PluginRegistry, default_registry
 from .policy import Decision, Policy
 from .routing import CostBudgetExceeded, RoutingError
 from .test_intel import (discover_stacks, run_test_plan,
@@ -59,7 +60,8 @@ class Agent:
                  role: str | None = None,
                  memory=True, memory_path: Path | None = None,
                  memory_max_items: int = DEFAULT_MAX_ITEMS,
-                 memory_max_tokens: int = DEFAULT_MAX_TOKENS):
+                 memory_max_tokens: int = DEFAULT_MAX_TOKENS,
+                 plugins=True):
         self.ws = Workspace(workspace)
         self.provider = provider
         self.policy = policy or Policy(mode="approve")
@@ -106,6 +108,21 @@ class Agent:
         self._memory_stored: list[str] = []
         self._current_task = ""
         self._first_error: str | None = None
+        # Day 8 browser/tool plugins: on by default (the policy
+        # network gate still decides every call), pass False to
+        # remove the tools entirely, or a PluginRegistry to share
+        # one across team phases / inject fixtures.
+        if isinstance(plugins, PluginRegistry):
+            self.plugins: PluginRegistry | None = plugins
+        elif plugins:
+            self.plugins = default_registry()
+        else:
+            self.plugins = None
+        self._plugin_calls: list[dict] = []
+        base_policy = getattr(self.policy, "base", self.policy)
+        if hasattr(base_policy, "plugin_tools"):
+            base_policy.plugin_tools = (
+                set(self.plugins.tools()) if self.plugins else set())
 
     # -- tool dispatch -------------------------------------------------
     def _dispatch(self, tool: str, args: dict) -> dict:
@@ -238,6 +255,33 @@ class Agent:
                     "created": result["created"],
                     "reinforced": result["reinforced"],
                     "superseded": result["superseded"]}
+        if self.plugins is not None and tool in self.plugins.tools():
+            owner = self.plugins.owner(tool)
+            target = str(args.get("url") or args.get("query")
+                         or "")[:160]
+            try:
+                result = self.plugins.call(tool, args)
+            except PluginError as exc:
+                self._plugin_calls.append(
+                    {"plugin": owner, "tool": tool, "target": target,
+                     "ok": False, "error": str(exc)[:240]})
+                self.log.append("plugin_call", {
+                    "role": self.role, "plugin": owner, "tool": tool,
+                    "target": target, "ok": False,
+                    "error": str(exc)[:240]})
+                raise WorkspaceError(str(exc)) from exc
+            detail = {}
+            for key in ("status", "bytes", "result_count",
+                        "redirects", "redactions", "truncated"):
+                if key in result:
+                    detail[key] = result[key]
+            self._plugin_calls.append(
+                {"plugin": owner, "tool": tool, "target": target,
+                 "ok": True, **detail})
+            self.log.append("plugin_call", {
+                "role": self.role, "plugin": owner, "tool": tool,
+                "target": target, "ok": True, **detail})
+            return result
         if tool == "git_status":
             return {"status": ws.git("status", "--short")}
         if tool == "git_diff":
@@ -330,6 +374,23 @@ class Agent:
                 "step": step, "tool": tool, "decision": verdict.decision.value,
                 "risk": verdict.risk.value, "reason": verdict.reason})
             if verdict.decision is not Decision.ALLOW:
+                if self.plugins is not None \
+                        and tool in self.plugins.tools():
+                    self.log.append("plugin_denied", {
+                        "step": step, "role": self.role,
+                        "plugin": self.plugins.owner(tool),
+                        "tool": tool,
+                        "decision": verdict.decision.value,
+                        "risk": verdict.risk.value,
+                        "reason": verdict.reason})
+                    self._plugin_calls.append({
+                        "plugin": self.plugins.owner(tool),
+                        "tool": tool,
+                        "target": str(args.get("url")
+                                      or args.get("query")
+                                      or "")[:160],
+                        "ok": False,
+                        "denied": verdict.reason})
                 obs = {"denied": verdict.reason, "risk": verdict.risk.value}
                 history.append({"tool": tool, "observation": obs})
                 continue
@@ -409,6 +470,14 @@ class Agent:
                        if self.memory is not None else
                        {"enabled": False, "retrieved": [],
                         "stored": []}),
+            "plugins": {
+                "enabled": self.plugins is not None,
+                "tools": (list(self.plugins.tools())
+                          if self.plugins else []),
+                "network": getattr(
+                    getattr(self.policy, "base", self.policy),
+                    "network", None),
+                "calls": list(self._plugin_calls)},
             "worktree": ({k: self.task_worktree.get(k) for k in
                           ("id", "branch", "path", "base_ref", "base_commit")}
                          if self.task_worktree else None),
