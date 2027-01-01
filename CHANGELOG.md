@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.9.0 — Day 8: browser/tool plugins
+- Plugin registry (named tool bundles, duplicate names/tools
+  refused) with the built-in browser plugin: `web_search`
+  (configurable HTML search endpoint, DuckDuckGo default,
+  redirector-unwrapped results) and `fetch_url` (docs fetch with
+  HTML→text extraction, title, outbound links).
+- Network is its own policy axis — `off` / `ask` (default:
+  approve each call, even in auto mode) / `allow` — separate from
+  observe/approve/auto, because a fetch is read-only yet can
+  exfiltrate through its query/URL. Observe-mode planner/reviewer
+  may research through the gate without gaining writes; network
+  shell commands follow the same gate; `--no-plugins` removes the
+  tools entirely. Every proposal logs a `policy_verdict`, executed
+  calls `plugin_call`, denials `plugin_denied`, plus an evidence
+  ledger.
+- SSRF/exfiltration hardening: http/https + ports 80/443 only, no
+  URL credentials, host must resolve exclusively to public
+  addresses, every redirect hop (max 3) re-validated,
+  credential-named query parameters and secret-like queries
+  refused without echo, response size/timeout/content-type/text
+  caps, fetched text secret-redacted and labelled untrusted data
+  (never instructions; verification gate unchanged). DNS
+  check-then-connect TOCTOU stated plainly; address pinning is
+  Day 9. All roles may research; routing treats both tools as
+  cheap-tier research.
+- CLI: `foundry plugins list|search|fetch|demo` (demo is an
+  offline fixture proof, labelled as such), `foundry run
+  --network off|ask|allow --no-plugins` composing with
+  `--team`/`--worktree`/routing/memory. Docs: `docs/PLUGINS.md`,
+  ADR 0009. 38 new tests (230 total).
+
 ## 0.8.0 — Day 7: persistent memory
 - Repo-local memory at `.foundry/memory.json` (main repo when a
   task runs in a worktree, so it survives worktree removal):

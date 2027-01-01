@@ -41,6 +41,8 @@ foundry routing demo   # cheap reads, strong writes, priced ledger
 foundry routing rules  # the routing rules, with reasons
 foundry memory demo    # second run uses stored facts, fewer steps
 foundry memory search "auth tests" .   # relevant repo memory
+foundry plugins demo    # web search + docs fetch through the gate
+foundry plugins fetch https://docs.python.org/3/ --yes
 ```
 
 ## Run a real task
@@ -202,9 +204,29 @@ offline: run 1 explores and remembers (6 steps), the bug returns,
 run 2 retrieves the fact and finishes verified in 3. See
 [docs/MEMORY.md](docs/MEMORY.md).
 
+## Browser/tool plugins
+
+The agent can research outside the repo — `web_search` and
+`fetch_url` (docs fetch with HTML→text extraction) — but network
+is **its own policy axis**, because a fetch is read-only yet can
+exfiltrate through its query/URL: `--network off` (nothing leaves
+the machine), `ask` (default; a human approves each call, even in
+auto mode), or `allow` (operator pre-approved research). Observe
+mode may research through the gate without gaining writes;
+`--no-plugins` removes the tools. Model-chosen URLs are untrusted:
+http/https + ports 80/443 only, no credentials, host must resolve
+exclusively to public addresses (SSRF), every redirect hop
+re-validated, credential-named query parameters refused, size/
+timeout/content-type caps, and fetched text secret-redacted and
+labelled **untrusted data, never instructions** — the verification
+gate is unchanged. Every proposal logs its policy verdict;
+executed and denied calls are hash-chained events with an evidence
+ledger. `foundry plugins demo` proves it offline against a fixture
+transport. See [docs/PLUGINS.md](docs/PLUGINS.md).
+
 ## Status
 
-Day 7 of a 15-day build (see [ROADMAP.md](ROADMAP.md)): core loop, policy,
+Day 8 of a 15-day build (see [ROADMAP.md](ROADMAP.md)): core loop, policy,
 event log, indexer, context packer, providers, CLI, the Software Engineer
 Lab, the 7 review gates + full-system builder, the patch engine v2
 (atomic multi-file patches, fuzzy anchors, byte-exact undo), test
@@ -215,8 +237,10 @@ reviewer with separate budgets and policies; the reviewer can block
 a patch), model routing with a per-role cost ledger (cheap
 research, strong write/review, hard cost caps), and persistent
 memory (repo facts/decisions/lessons retrieved by relevance,
-capped) are working — 192 tests green. Browser/tool plugins, a
-web UI, and the benchmark harness land in the following days —
+capped), and browser/tool plugins (web search + docs fetch behind
+the network gate, SSRF-hardened, untrusted-labelled) are working —
+230 tests green. Sandbox hardening, a web UI, and the benchmark
+harness land in the following days —
 each day ships tested, working code.
 
 ## Author
